@@ -1,0 +1,24 @@
+/**
+ * @droidhub/sdk: connect any app to a DroidHub room. Send video in and get
+ * video out, send and receive real-time data, and manage rooms, keys and
+ * orgs. What the video and data mean is up to your app.
+ *
+ * The runtime entry points (node, browser) add the transport that joins
+ * rooms; package.json picks the right one.
+ */
+export { DroidHub } from "./client.js";
+export type { DroidHubOptions, RoomHandle, Rooms } from "./client.js";
+export { DroidHubError } from "./errors.js";
+export type {
+  DataMessage,
+  FrameSource,
+  LocalVideo,
+  MediaElementLike,
+  MediaTrackLike,
+  Participant,
+  RemoteVideo,
+  RoomConnection,
+  SendOptions,
+  VideoFrame,
+} from "./connection.js";
+export type * from "./types.js";
