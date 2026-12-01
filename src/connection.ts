@@ -1,4 +1,4 @@
-import type { Capability, ConnectionGrant } from "./types.js";
+import type { Capability, ConnectionGrant, EstopState } from "./types.js";
 
 /** Someone else in the room. */
 export interface Participant {
@@ -14,7 +14,8 @@ export interface Participant {
 export interface DataMessage {
   topic: string;
   /**
-   * Sender's identity. Null when it can't be told: in Node, for what a
+   * Sender's identity. Null when a server sent it through the API
+   * (`room.data.send`), or when it can't be told: in Node, for what a
    * newcomer sends in its first moments, before the room has announced it.
    */
   from: string | null;
@@ -58,6 +59,25 @@ export interface MediaElementLike {
   srcObject: unknown;
 }
 
+/** The connection's link to the room. */
+export type ConnectionState = "connected" | "reconnecting" | "disconnected";
+
+export interface RpcCallOptions {
+  /** How long to wait for the answer. Default: 10000 ms. */
+  timeoutMs?: number;
+}
+
+/** Who's calling an RPC method. */
+export interface RpcContext {
+  from: string;
+}
+
+/**
+ * Answers one RPC method. Return a JSON-serialisable value (or a promise of
+ * one); throw to fail the call. A DroidHubError's code reaches the caller.
+ */
+export type RpcHandler = (payload: any, context: RpcContext) => unknown | Promise<unknown>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
 /** The video this connection publishes. */
 export interface LocalVideo {
   readonly name: string;
@@ -85,26 +105,57 @@ type Off = () => void;
 export interface RoomConnection {
   readonly roomId: string;
   readonly identity: string;
+  /**
+   * What this connection may do now. It follows changes your server makes
+   * with `room.participants.update()`; the "capabilities" event says when.
+   */
   readonly can: readonly Capability[];
+  readonly state: ConnectionState;
+  /** The room's e-stop while it's latched: nobody can send data until it's cleared. */
+  readonly estop: EstopState | null;
   /** Everyone else in the room right now. */
   participants(): Participant[];
 
   readonly video: {
-    /** Publish this connection's video: a FrameSource in Node, a MediaStreamTrack in a browser. */
-    publish(input: FrameSource | MediaTrackLike): Promise<LocalVideo>;
+    /**
+     * Publish this connection's video: a FrameSource in Node; in a browser a
+     * MediaStreamTrack, or "camera" or "screen" to ask the user for one.
+     */
+    publish(input: FrameSource | MediaTrackLike | "camera" | "screen"): Promise<LocalVideo>;
     /** Video received so far that's still being published. Needs video.receive. */
     streams(): RemoteVideo[];
     on(event: "stream" | "ended", handler: (video: RemoteVideo) => void): Off;
   };
 
   readonly data: {
-    /** Send on a topic. Needs data.publish. */
+    /** Send on a topic. Needs data.publish, and fails while the room is e-stopped. */
     send(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<void>;
     /** Receive one topic, or every topic with "*". */
     on(topic: string, handler: (message: DataMessage) => void): Off;
   };
 
-  on(event: "participant.joined" | "participant.left", handler: (participant: Participant) => void): Off;
+  /**
+   * Request and response over the room's data channel: call a method on
+   * another connection and await its answer. Both sides need data.publish.
+   * Payloads are JSON.
+   */
+  readonly rpc: {
+    /** Call `method` on the connection named `identity`. Fails with rpc_timeout if it doesn't answer. */
+    call<T = unknown>(identity: string, method: string, payload?: unknown, options?: RpcCallOptions): Promise<T>;
+    /** Answer `method` for anyone who calls it. One handler per method; a new one replaces the old. */
+    handle(method: string, handler: RpcHandler): Off;
+  };
+
+  on(
+    event: "participant.joined" | "participant.left" | "participant.updated",
+    handler: (participant: Participant) => void
+  ): Off;
+  /** This connection's `can` changed. */
+  on(event: "capabilities", handler: (can: readonly Capability[]) => void): Off;
+  /** The e-stop was latched (a state) or cleared (null). */
+  on(event: "estop", handler: (estop: EstopState | null) => void): Off;
+  /** The link dropped and is being restored, or was. */
+  on(event: "reconnecting" | "reconnected", handler: () => void): Off;
   on(event: "disconnected", handler: (reason: string) => void): Off;
 
   disconnect(): Promise<void>;

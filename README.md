@@ -90,11 +90,61 @@ screenElement.addEventListener("pointermove", (e) => {
 When the session ends, `await dh.keys.revoke(host.key.id)` disconnects the host
 at once.
 
+## One driver at a time
+
+Your server decides who may send commands, and changes it while everyone stays
+connected. Mint viewers' keys without `data.publish` (a change lasts for the
+connection, and reconnecting gets the key's capabilities again); give it to
+whoever's turn it is and take it from the last driver:
+
+```ts
+const room = dh.room(roomId);
+
+async function handOver(from: string | null, to: string) {
+  if (from) await room.participants.update(from, { can: ["video.receive"] });
+  await room.participants.update(to, { can: ["video.receive", "data.publish"] });
+  await room.data.send("turn", JSON.stringify({ driver: to }));
+}
+
+// Stop everything, whoever is driving.
+await room.estop("Operator pressed stop");
+```
+
+Each connection hears about it:
+
+```ts
+conn.on("capabilities", (can) => setControlsEnabled(can.includes("data.publish")));
+conn.on("estop", (estop) => showBanner(estop ? `Stopped: ${estop.reason}` : null));
+```
+
+## Request and response
+
+`rpc` calls a method on another connection and waits for its answer, over the
+room's data channel. Both sides need `data.publish`.
+
+```ts
+// On the robot, the kiosk, the desktop host…
+conn.rpc.handle("battery", async () => ({ percent: await readBattery() }));
+
+// Anywhere else in the room
+const { percent } = await conn.rpc.call<{ percent: number }>("robot-1", "battery");
+```
+
+A handler's thrown error reaches the caller as a `DroidHubError` with the same
+`code`. A call nobody answers fails with `rpc_timeout` (10 s by default; pass
+`{ timeoutMs }`).
+
 ## Reference
 
-### `new DroidHub({ key, baseUrl?, fetch? })`
+### `new DroidHub({ key, baseUrl?, fetch?, maxRetries? })`
 
-`baseUrl` defaults to `https://platform.droidhub.cloud`.
+`baseUrl` defaults to `https://platform.droidhub.cloud`. The client retries a
+request the API rate-limited (after its `Retry-After`), and reads that hit a
+network error or a 502, 503 or 504, up to `maxRetries` times (default 2; 0
+turns it off).
+
+`dh.whoami()` returns the key the client was made with and what it can do:
+`{ kind: "api", scopes, … }` or `{ kind: "stream", roomId, identity, can, … }`.
 
 ### Rooms
 
@@ -109,6 +159,13 @@ at once.
 | `dh.room(id).keys.list()` | `keys:read` | `StreamKey[]` |
 | `dh.room(id).connect({ identity?, can?, video?, name? })` | `rooms:connect`, or a stream key for that room | `RoomConnection` |
 | `dh.room(id).grant(options?)` | same as `connect` | the grant, without joining |
+| `dh.room(id).sessions()` | `rooms:read`, or a stream key for that room | `RoomSession[]`, newest first |
+| `dh.room(id).participants.list()` / `.get(identity)` | `rooms:read`, or a stream key for that room | `RoomParticipant[]` / `RoomParticipant \| null` |
+| `dh.room(id).participants.update(identity, { can })` | `rooms:write`, plus `rooms:connect` to add a capability | `RoomParticipant` |
+| `dh.room(id).participants.remove(identity)` | `rooms:write` | |
+| `dh.room(id).data.send(topic, payload, { to?, reliable? })` | `rooms:connect` | `{ sent }` |
+| `dh.room(id).estop(reason?)` / `.clearEstop()` | `rooms:write` or `controller:write` | `EstopState` / |
+| `dh.keys.get(keyId)` | `keys:read` | `StreamKey` |
 | `dh.keys.revoke(keyId)` | `keys:write` | `{ key, disconnected }` |
 
 `hls` decides which video streams are recorded to HLS: `"off"`, `"main"` (the
@@ -121,31 +178,57 @@ when it has none; it can't choose one (`identity_not_allowed`), so whoever
 holds a shared key can't pose as someone else. While a room is e-stopped,
 connections can't send data until the e-stop is cleared.
 
+`participants.update` changes what a live connection may do without it
+reconnecting: `video.receive` and `data.publish` turn on or off at once.
+`video.publish` stays as the connection was granted (`publish_fixed`), and only
+connections made through API v2 can change (`not_updatable`). `remove`
+disconnects someone; revoke their key to keep them out. `data.send` sends from
+your server without joining: receivers get `from: null`, it's refused while the
+room is e-stopped (`estopped`), and `sent` is false when the room isn't open.
+
 ### Your organisation
 
 | Call | Needs |
 |---|---|
-| `dh.org.get()` | `org:read` |
-| `dh.org.keys.list()` / `.create({ name, permissions })` / `.delete(id)` | `org:read` / `org:write` |
+| `dh.org.get()` / `.update({ name?, slug? })` | `org:read` / `org:write` |
+| `dh.org.keys.list()` / `.get(id)` / `.create({ name, permissions, expiresIn? })` / `.delete(id)` | `org:read` / `org:write` |
 | `dh.org.members.list()` | `org:read` |
-| `dh.org.webhooks.list()` / `.create(url)` / `.delete(id)` | `webhooks:manage` |
+| `dh.org.members.update(userId, { role })` / `.remove(userId)` | every scope |
+| `dh.org.invitations.list()` | `org:read` |
+| `dh.org.invitations.create({ email, role? })` / `.cancel(id)` | every scope |
+| `dh.org.webhooks.list()` / `.create(url)` / `.update(id, { enabled })` / `.test(id)` / `.delete(id)` | `webhooks:manage` |
 
-A key can't create or delete a key holding a scope it doesn't hold itself.
+A key can't create or delete a key holding a scope it doesn't hold itself, and
+nothing a key creates outlives it: a key that expires caps the expiry of the
+API keys and stream keys it makes. An API key's `expiresIn` runs from a day to
+a year. `streams:write` grants `rooms:write`, except the e-stop and
+`participants.update`. An admin can do anything a key
+can, so managing members takes a key holding every scope; roles are `admin` and
+`member`, and owners are managed in the dashboard. An invitation is accepted at
+its `acceptUrl` within 48 hours; when `emailed` is false, send the link
+yourself. An organisation can have 100 invitations waiting. `webhooks.test(id)` sends a signed `webhook.test` event and returns
+`{ ok, status, error }`.
 
 ### `RoomConnection`
 
 | Member | |
 |---|---|
-| `video.publish(source)` | Node: `{ width, height }`, then `pushFrame({ width, height, format: "rgba", data })`. Browser: a video `MediaStreamTrack`. Needs `video.publish`. The video goes out under the name given at `connect` (`video`, default `"main"`). |
+| `video.publish(source)` | Node: `{ width, height }`, then `pushFrame({ width, height, format: "rgba", data })`. Browser: a video `MediaStreamTrack`, or `"camera"` / `"screen"` to ask the user for one. Needs `video.publish`. The video goes out under the name given at `connect` (`video`, default `"main"`). |
 | `video.on("stream" \| "ended", handler)`, `video.streams()` | Other connections' video. Node: `for await (const frame of video.frames())` gives RGBA frames. Browser: `video.attach(element)`. Needs `video.receive`. |
-| `data.send(topic, payload, { reliable?, to? })` | `payload` is a string or bytes. Reliable messages arrive in order; lossy ones are faster and may drop. Needs `data.publish`. |
+| `data.send(topic, payload, { reliable?, to? })` | `payload` is a string or bytes. Reliable messages arrive in order; lossy ones are faster and may drop. Needs `data.publish`; fails with `estopped` while the room is e-stopped. |
 | `data.on(topic \| "*", handler)` | `message.topic`, `.from`, `.bytes`, `.text()`, `.json()`. |
-| `participants()`, `on("participant.joined" \| "participant.left" \| "disconnected", handler)` | Who else is in the room, and what they may do. |
+| `rpc.handle(method, handler)`, `rpc.call(identity, method, payload?, { timeoutMs? })` | Request and response with another connection. |
+| `participants()`, `on("participant.joined" \| "participant.left" \| "participant.updated", handler)` | Who else is in the room, and what they may do. |
+| `can`, `on("capabilities", handler)` | What this connection may do now; follows `participants.update`. |
+| `estop`, `on("estop", handler)` | The room's e-stop while latched, `null` once cleared. |
+| `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. |
 | `disconnect()` | |
 
-In Node, a message sent in a newcomer's first moments (about 2 seconds, before
+In Node, a message sent in a newcomer's first moments (about 3 seconds, before
 the room has announced it) arrives with `from: null`. Everything is delivered;
-only the sender can be unknown that early.
+only the sender can be unknown that early. Messages your server sends with
+`dh.room(id).data.send` always arrive with `from: null`. Topics starting with
+`dh.` are the SDK's own.
 
 ### Errors
 
@@ -157,10 +240,15 @@ was no answer), `code` (`not_found`, `insufficient_scope`, `wrong_room`,
 
 ```ts
 const event = await DroidHub.verifyWebhook(rawBody, req.headers["x-droidhub-signature"], secret);
+
+if (event.type === "stream.live") {
+  console.log(event.data.streamId, event.data.name); // typed by event type
+}
 ```
 
 Pass the raw body, before any JSON parsing. It throws `invalid_signature` if
-the body doesn't match.
+the body doesn't match. Events are typed by `type` (`WebhookEventMap` lists
+them); they name rooms "streams", so `streamId` is the room's id.
 
 ## Development
 
@@ -170,8 +258,9 @@ npm run build
 ```
 
 The tests run against a real DroidHub, with an API key from a test
-organisation: they create and delete rooms, stream keys, an API key and a
-webhook. The key needs the `rooms`, `keys`, `org` and `webhooks` scopes.
+organisation: they create and delete rooms, stream keys, API keys, a webhook
+and an invitation, rename the organisation and put it back, and latch and clear
+an e-stop. The key needs every scope.
 
 ```sh
 export DROIDHUB_URL=https://platform.droidhub.cloud

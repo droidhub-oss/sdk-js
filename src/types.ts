@@ -15,8 +15,37 @@ export interface Room {
   /** The main video stream's HLS playlist. */
   hlsPlaybackUrl: string | null;
   videoStreams: VideoStreamInfo[];
+  /** Latched: nobody in the room can send data until it's cleared. */
+  estop: EstopState | null;
   createdAt: Timestamp;
   updatedAt: Timestamp;
+}
+
+/** A latched e-stop. */
+export interface EstopState {
+  at: Timestamp;
+  reason: string | null;
+}
+
+/** One live period of a room: from the first video stream connecting to the room closing. */
+export interface RoomSession {
+  id: string;
+  startedAt: Timestamp;
+  /** Null while it's live. */
+  endedAt: Timestamp | null;
+}
+
+/** A connection to a room, as the API sees it. */
+export interface RoomParticipant {
+  identity: string;
+  name: string | null;
+  /** What it may do. For connections made outside API v2, what its permissions allow now. */
+  can: Capability[];
+  /** The name its video is published under, when it publishes video. */
+  video: string | null;
+  /** The stream key it connected with; null for an API key or the dashboard. */
+  keyId: string | null;
+  joinedAt: Timestamp;
 }
 
 /** A video stream published into a room, as the API reports it. */
@@ -65,12 +94,54 @@ export interface Org {
   createdAt: Timestamp;
 }
 
+export type MemberRole = "owner" | "admin" | "member";
+
 export interface Member {
   userId: string;
   name: string;
   email: string;
-  role: string;
+  role: MemberRole;
   joinedAt: Timestamp;
+}
+
+/** An invitation to join the organisation that hasn't been accepted yet. */
+export interface Invitation {
+  id: string;
+  email: string;
+  role: Exclude<MemberRole, "owner">;
+  status: string;
+  expiresAt: Timestamp;
+  createdAt: Timestamp;
+}
+
+/** The key a client was made with, and what it can do. */
+export type WhoAmI =
+  | {
+      kind: "api";
+      orgId: string;
+      keyId: string;
+      name: string | null;
+      /** Every scope it holds, counting the ones a v1 scope grants. */
+      scopes: string[];
+      expiresAt: Timestamp | null;
+    }
+  | {
+      kind: "stream";
+      orgId: string;
+      roomId: string;
+      /** Null for a room's original v1 key. */
+      keyId: string | null;
+      /** The identity it connects as; null gives each connection a guest identity. */
+      identity: string | null;
+      can: Capability[];
+      expiresAt: Timestamp | null;
+    };
+
+/** How an endpoint answered a test event. `status` is null when it couldn't be reached. */
+export interface WebhookTestResult {
+  ok: boolean;
+  status: number | null;
+  error: string | null;
 }
 
 export interface WebhookEndpoint {
@@ -81,12 +152,46 @@ export interface WebhookEndpoint {
 }
 
 /** A signed event POSTed to a webhook endpoint. */
-export interface WebhookEvent<T = Record<string, unknown>> {
+export interface WebhookEvent<T = Record<string, unknown>, K extends string = string> {
   id: string;
-  type: string;
+  type: K;
   createdAt: Timestamp;
   data: T;
 }
+
+/**
+ * What each webhook event carries. Events name rooms "streams" and video
+ * streams "cameras": `streamId` is the room's id.
+ */
+export interface WebhookEventMap {
+  /** The room went live: its first video stream connected. */
+  "stream.live": { streamId: string; name: string };
+  /** The main video stream's HLS playlist is ready. */
+  "stream.hls_ready": { streamId: string; hlsPlaybackUrl: string };
+  /** The room closed. `hlsPlaybackUrl` is the recording, if HLS was on. */
+  "stream.ended": { streamId: string; hlsPlaybackUrl: string | null };
+  "stream.estopped": { streamId: string; reason: string | null; by: "api" | "dashboard" };
+  "stream.estop_cleared": { streamId: string };
+  "camera.connected": { streamId: string; camera: string; identity: string };
+  "camera.disconnected": { streamId: string; camera: string; identity: string };
+  "camera.hls_ready": { streamId: string; camera: string; hlsPlaybackUrl: string };
+  /** From API v1's controller assignment. */
+  "controller.assigned": { streamId: string; identity: string; assignedBy: "api" | "dashboard" };
+  "controller.revoked": {
+    streamId: string;
+    identity: string;
+    reason: "api" | "dashboard" | "disconnected" | "timeout" | "estop";
+  };
+  /** Sent by `dh.org.webhooks.test()`. */
+  "webhook.test": { endpointId: string };
+}
+
+export type WebhookEventType = keyof WebhookEventMap;
+
+/** Any event DroidHub sends: narrow it by `type`. */
+export type DroidHubWebhookEvent = {
+  [K in WebhookEventType]: WebhookEvent<WebhookEventMap[K], K>;
+}[WebhookEventType];
 
 /** What it takes to join a room: the transport to use and its credentials. */
 export interface ConnectionGrant {

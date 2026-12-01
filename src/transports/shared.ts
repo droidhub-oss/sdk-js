@@ -1,6 +1,14 @@
 import { DroidHubError } from "../errors.js";
-import type { DataMessage, Participant } from "../connection.js";
-import type { Capability } from "../types.js";
+import type {
+  ConnectionState,
+  DataMessage,
+  Participant,
+  RemoteVideo,
+  RpcCallOptions,
+  RpcHandler,
+  SendOptions,
+} from "../connection.js";
+import type { Capability, ConnectionGrant, EstopState } from "../types.js";
 
 /** A tiny typed event hub: handlers per key, unsubscribe by calling what `on` returns. */
 export class Hub<T> {
@@ -41,22 +49,248 @@ export function dataMessage(topic: string, from: string | null, bytes: Uint8Arra
   };
 }
 
-/** What the platform put in a participant's token metadata. */
-export function participantFrom(identity: string, name: string | undefined, metadata: string | undefined): Participant {
-  let can: Capability[] = [];
-  let video: string | null = null;
+function parseJson(text: string | undefined): Record<string, unknown> | null {
+  if (!text) return null;
   try {
-    const meta = metadata ? (JSON.parse(metadata) as { can?: unknown; camera?: unknown; role?: unknown }) : {};
-    if (Array.isArray(meta.can)) can = meta.can.filter((c): c is Capability => typeof c === "string");
-    if (typeof meta.camera === "string") video = meta.camera;
+    const value = JSON.parse(text) as unknown;
+    return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
   } catch {
-    // not JSON: nothing to read
+    return null;
   }
-  return { identity, name: name || undefined, can, video };
+}
+
+/** What the platform granted a connection, from its metadata; null when it doesn't say. */
+export function grantedCan(metadata: string | undefined): Capability[] | null {
+  const can = parseJson(metadata)?.can;
+  return Array.isArray(can) ? can.filter((c): c is Capability => typeof c === "string") : null;
+}
+
+/** What the platform put in a participant's metadata. */
+export function participantFrom(identity: string, name: string | undefined, metadata: string | undefined): Participant {
+  const camera = parseJson(metadata)?.camera;
+  return {
+    identity,
+    name: name || undefined,
+    can: grantedCan(metadata) ?? [],
+    video: typeof camera === "string" ? camera : null,
+  };
+}
+
+/** The e-stop the platform keeps in the room's metadata. */
+export function estopFrom(roomMetadata: string | undefined): EstopState | null {
+  const state = parseJson(roomMetadata)?.droidhub as { estop?: { at?: unknown; reason?: unknown } } | undefined;
+  const estop = state?.estop;
+  if (!estop || typeof estop.at !== "string") return null;
+  return { at: estop.at, reason: typeof estop.reason === "string" ? estop.reason : null };
 }
 
 export function requireCapability(can: readonly Capability[], needed: Capability): void {
   if (!can.includes(needed)) {
     throw new DroidHubError("insufficient_capability", `This connection can't ${needed}.`, 403);
+  }
+}
+
+/* ------------------------------------------------------------------- RPC */
+
+/** Reserved topic RPC travels on; "*" listeners don't see it. */
+export const RPC_TOPIC = "dh.rpc";
+const DEFAULT_RPC_TIMEOUT_MS = 10_000;
+
+type RpcRequest = { rpc: 1; kind: "req"; id: string; method: string; from: string; payload: unknown };
+type RpcResponse =
+  | { rpc: 1; kind: "res"; id: string; ok: true; payload: unknown }
+  | { rpc: 1; kind: "res"; id: string; ok: false; error: { code: string; message: string } };
+
+function randomId(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+type Pending = {
+  to: string;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+/**
+ * Request/response on top of data messages, so it works over any transport:
+ * a call goes to one identity on RPC_TOPIC and waits for the answer with the
+ * same id.
+ */
+class Rpc {
+  private readonly handlers = new Map<string, RpcHandler>();
+  private readonly pending = new Map<string, Pending>();
+
+  constructor(
+    private readonly self: string,
+    private readonly send: (to: string, envelope: RpcRequest | RpcResponse) => Promise<void>
+  ) {}
+
+  handle(method: string, handler: RpcHandler): () => void {
+    this.handlers.set(method, handler);
+    return () => {
+      if (this.handlers.get(method) === handler) this.handlers.delete(method);
+    };
+  }
+
+  async call<T>(identity: string, method: string, payload: unknown, options?: RpcCallOptions): Promise<T> {
+    const id = randomId();
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    const answer = new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new DroidHubError("rpc_timeout", `${identity} didn't answer ${method} within ${timeoutMs} ms.`));
+      }, timeoutMs);
+      this.pending.set(id, { to: identity, resolve, reject, timer });
+    });
+    try {
+      await this.send(identity, { rpc: 1, kind: "req", id, method, from: this.self, payload: payload ?? null });
+    } catch (err) {
+      const call = this.pending.get(id);
+      if (call) clearTimeout(call.timer);
+      this.pending.delete(id);
+      throw err;
+    }
+    return answer as Promise<T>;
+  }
+
+  receive(message: DataMessage): void {
+    let envelope: RpcRequest | RpcResponse;
+    try {
+      envelope = message.json();
+    } catch {
+      return;
+    }
+    if (envelope?.rpc !== 1 || typeof envelope.id !== "string") return;
+
+    if (envelope.kind === "res") {
+      const call = this.pending.get(envelope.id);
+      // Only the connection that was called can answer.
+      if (!call || (message.from !== null && message.from !== call.to)) return;
+      this.pending.delete(envelope.id);
+      clearTimeout(call.timer);
+      if (envelope.ok) call.resolve(envelope.payload);
+      else call.reject(new DroidHubError(envelope.error?.code ?? "rpc_error", envelope.error?.message ?? "The call failed."));
+      return;
+    }
+    if (envelope.kind === "req") void this.answer(envelope, message.from ?? envelope.from);
+  }
+
+  private async answer(request: RpcRequest, from: string): Promise<void> {
+    if (typeof from !== "string" || !from) return;
+    let response: RpcResponse;
+    const handler = this.handlers.get(request.method);
+    if (!handler) {
+      response = {
+        rpc: 1,
+        kind: "res",
+        id: request.id,
+        ok: false,
+        error: { code: "rpc_unknown_method", message: `${this.self} doesn't handle ${request.method}.` },
+      };
+    } else {
+      try {
+        const result = await handler(request.payload, { from });
+        response = { rpc: 1, kind: "res", id: request.id, ok: true, payload: result ?? null };
+      } catch (err) {
+        const code = err instanceof DroidHubError ? err.code : "rpc_error";
+        const message = err instanceof Error ? err.message : String(err);
+        response = { rpc: 1, kind: "res", id: request.id, ok: false, error: { code, message } };
+      }
+    }
+    // Without data.publish (or while e-stopped) there's no way to answer: the caller times out.
+    await this.send(from, response).catch(() => {});
+  }
+
+  close(): void {
+    for (const call of this.pending.values()) {
+      clearTimeout(call.timer);
+      call.reject(new DroidHubError("not_connected", "The connection ended before the answer came."));
+    }
+    this.pending.clear();
+  }
+}
+
+/* ---------------------------------------------------------- connection */
+
+/**
+ * What every transport's connection keeps the same way: its capabilities,
+ * the room's e-stop, the link state, events, data routing and RPC. The
+ * transport feeds it what its media server reports and supplies `sendData`.
+ */
+export class ConnectionCore {
+  readonly roomId: string;
+  readonly identity: string;
+  can: readonly Capability[];
+  estop: EstopState | null = null;
+  state: ConnectionState = "connected";
+
+  readonly events = new Hub<unknown>();
+  readonly messages = new Hub<DataMessage>();
+  readonly videos = new Hub<RemoteVideo>();
+  readonly rpc: { call: Rpc["call"]; handle: Rpc["handle"] };
+  private readonly rpcLayer: Rpc;
+
+  constructor(
+    grant: ConnectionGrant,
+    private readonly sendData: (topic: string, bytes: Uint8Array, options?: SendOptions) => Promise<void>
+  ) {
+    this.roomId = grant.room.id;
+    this.identity = grant.identity;
+    this.can = grant.can;
+    this.rpcLayer = new Rpc(grant.identity, (to, envelope) =>
+      this.send(RPC_TOPIC, JSON.stringify(envelope), { to: [to], reliable: true })
+    );
+    this.rpc = {
+      call: (identity, method, payload, options) => this.rpcLayer.call(identity, method, payload, options),
+      handle: (method, handler) => this.rpcLayer.handle(method, handler),
+    };
+  }
+
+  /** Send on a topic, if this connection may right now. */
+  async send(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<void> {
+    if (this.state === "disconnected") throw new DroidHubError("not_connected", "This connection has ended.");
+    requireCapability(this.can, "data.publish");
+    if (this.estop) {
+      throw new DroidHubError("estopped", "The room is e-stopped: nobody can send data until it's cleared.", 409);
+    }
+    await this.sendData(topic, toBytes(payload), options);
+  }
+
+  receive(message: DataMessage): void {
+    if (message.topic === RPC_TOPIC) {
+      this.rpcLayer.receive(message);
+      return;
+    }
+    this.messages.emit(message.topic, message);
+    this.messages.emit("*", message);
+  }
+
+  /** This connection's own metadata changed: its grant may have. */
+  ownMetadata(metadata: string | undefined): void {
+    const can = grantedCan(metadata);
+    if (!can || (can.length === this.can.length && can.every((c) => this.can.includes(c)))) return;
+    this.can = can;
+    this.events.emit("capabilities", can);
+  }
+
+  roomMetadata(metadata: string | undefined, quiet = false): void {
+    const estop = estopFrom(metadata);
+    if (estop?.at === this.estop?.at && estop?.reason === this.estop?.reason) return;
+    this.estop = estop;
+    if (!quiet) this.events.emit("estop", estop);
+  }
+
+  link(state: ConnectionState, detail?: string): void {
+    if (state === this.state) return;
+    this.state = state;
+    if (state === "reconnecting") this.events.emit("reconnecting", undefined);
+    else if (state === "connected") this.events.emit("reconnected", undefined);
+    else {
+      this.rpcLayer.close();
+      this.events.emit("disconnected", detail ?? "");
+    }
   }
 }

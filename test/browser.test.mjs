@@ -30,7 +30,7 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const pageUrl = `http://127.0.0.1:${server.address().port}/`;
 
 const cleanup = [];
-let host, browser, nodeViewer;
+let host, browser, nodeViewer, nodeRpc;
 try {
   const dh = new DroidHub({ key: apiKey, baseUrl });
   const room = await dh.room.create({ name: "SDK browser test", hls: "off" });
@@ -39,6 +39,7 @@ try {
   const viewerKey = await dh.room(room.id).keys.create({ identity: "browser-viewer", can: ["video.receive", "data.publish"] });
   const cameraKey = await dh.room(room.id).keys.create({ identity: "browser-cam", can: ["video.publish"] });
   const nodeViewerKey = await dh.room(room.id).keys.create({ identity: "node-viewer", can: ["video.receive"] });
+  const helperKey = await dh.room(room.id).keys.create({ identity: "browser-helper", can: ["video.publish"] });
   host = await startHost(hostKey.streamKey, room.id);
 
   browser = await puppeteer.launch({
@@ -86,6 +87,35 @@ try {
   const info = await dh.room(room.id).get();
   check("the room lists both video streams", ["main", "webcam"].every((n) => info.videoStreams.some((v) => v.name === n && v.status === "live")), info.videoStreams.map((v) => `${v.name}:${v.identity}`).join(" "));
 
+  /* ------------------------------------- publish("camera") asks for one */
+  const gotFront = new Promise((resolve) => {
+    nodeViewer.video.on("stream", (v) => v.name === "front" && resolve(v));
+  });
+  await page.evaluate((b, k, r) => window.runHelperCamera(b, k, r), baseUrl, helperKey.streamKey, room.id);
+  const front = await Promise.race([gotFront, sleep(20000).then(() => null)]);
+  check('video.publish("camera") captures and publishes the camera', front?.from === "browser-helper", front ? `${front.from}/${front.name}` : "nothing");
+
+  /* ------------------------------------------- RPC between browser and Node */
+  nodeRpc = await dh.room(room.id).connect({ identity: "node-rpc" });
+  nodeRpc.rpc.handle("whoami", (_payload, { from }) => from);
+  const pong = await nodeRpc.rpc.call("browser-viewer", "ping", 42);
+  check("Node calls a method the browser handles", pong?.pong === 42 && pong.from === "node-rpc", JSON.stringify(pong));
+  const asked = await page.evaluate(() => window.callNode("node-rpc", "whoami"));
+  check("and the browser calls Node", asked === "browser-viewer", asked);
+
+  /* ---------------------------- e-stop and capability changes reach the page */
+  const pageLog = () => page.evaluate(() => window.__log);
+  await dh.room(room.id).estop("browser test");
+  await waitFor("the page to hear the e-stop", async () => (await pageLog()).includes("ESTOP browser test"), 10000);
+  check('the page hears the e-stop ("estop")', true);
+  check("and can't send while it's latched", (await page.evaluate(() => window.trySend())) === "estopped");
+  await dh.room(room.id).clearEstop();
+  await waitFor("the page to hear it cleared", async () => (await pageLog()).includes("ESTOP cleared"), 10000);
+  check("and hears it cleared", (await page.evaluate(() => window.trySend())) === "sent");
+  await dh.room(room.id).participants.update("browser-viewer", { can: ["video.receive"] });
+  await waitFor("the page to hear its new capabilities", async () => (await pageLog()).includes("CAN video.receive"), 10000);
+  check('the page hears its capabilities change ("capabilities")', (await page.evaluate(() => window.trySend())) === "insufficient_capability");
+
   /* ----------------------------------------------------------- errors */
   check("no console errors in the page", consoleErrors.length === 0, consoleErrors.join(" | "));
   check("a bad key fails with a typed error in the browser", (await page.evaluate((b, r) => window.tryBadKey(b, r), baseUrl, room.id)) === "401 unauthorized");
@@ -93,6 +123,7 @@ try {
   check("run completed", false, String(error?.stack ?? error).slice(0, 500));
 } finally {
   await nodeViewer?.disconnect().catch(() => {});
+  await nodeRpc?.disconnect().catch(() => {});
   await browser?.close().catch(() => {});
   host?.kill("SIGTERM");
   for (const undo of cleanup.reverse()) await undo().catch(() => {});

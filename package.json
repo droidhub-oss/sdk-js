@@ -1,7 +1,7 @@
 {
   "name": "@droidhub/sdk",
-  "version": "0.1.0",
-  "description": "Connect any app to a DroidHub room: send and receive video, send and receive real-time data, and manage rooms, keys and orgs.",
+  "version": "0.2.0",
+  "description": "Connect any app to a DroidHub room: send and receive video and real-time data, call methods across the room, and manage rooms, connections, keys and orgs.",
   "license": "MIT",
   "homepage": "https://platform.droidhub.cloud/docs/sdk",
   "repository": {
@@ -48,7 +48,7 @@
     "build": "npm run clean && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prepack": "npm run build",
-    "test": "npm run build && node test/node.test.mjs",
+    "test": "npm run build && node test/node.test.mjs && node test/platform.test.mjs",
     "test:browser": "npm run build && node test/browser.test.mjs"
   },
   "peerDependencies": {

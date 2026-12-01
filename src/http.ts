@@ -1,14 +1,55 @@
 import { DroidHubError } from "./errors.js";
 
-export type HttpOptions = { key: string; baseUrl: string; fetch: typeof fetch };
+export type HttpOptions = {
+  key: string;
+  baseUrl: string;
+  fetch: typeof fetch;
+  /** How many times to retry a request that may succeed on a second try. */
+  maxRetries: number;
+};
 
-/** One call to the v2 API: JSON in, JSON out, errors as DroidHubError. */
-export async function request<T>(
-  http: HttpOptions,
-  method: "GET" | "POST" | "PATCH" | "DELETE",
-  path: string,
-  body?: unknown
-): Promise<T> {
+type Method = "GET" | "POST" | "PATCH" | "DELETE";
+
+/** The longest Retry-After the SDK waits out by itself; longer ones are thrown. */
+const MAX_RETRY_WAIT_MS = 30_000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Whether a failed attempt is worth repeating. A 429 was refused before
+ * anything happened, so any request may repeat it. A network error or a 502,
+ * 503 or 504 may have landed or not, so only reads repeat those.
+ */
+function retryable(method: Method, error: DroidHubError): boolean {
+  if (error.status === 429) return true;
+  if (method !== "GET") return false;
+  return error.status === 0 || error.status === 502 || error.status === 503 || error.status === 504;
+}
+
+/** Exponential backoff with jitter, or the server's Retry-After. */
+function delayFor(attempt: number, error: DroidHubError): number {
+  if (error.retryAfter !== undefined) return error.retryAfter * 1000;
+  return Math.min(250 * 2 ** attempt, 4000) * (0.5 + Math.random() / 2);
+}
+
+/**
+ * One call to the v2 API: JSON in, JSON out, errors as DroidHubError.
+ * Retries what's safe to retry (see `retryable`) up to `maxRetries` times.
+ */
+export async function request<T>(http: HttpOptions, method: Method, path: string, body?: unknown): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await attemptRequest<T>(http, method, path, body);
+    } catch (err) {
+      if (!(err instanceof DroidHubError) || attempt >= http.maxRetries || !retryable(method, err)) throw err;
+      const wait = delayFor(attempt, err);
+      if (wait > MAX_RETRY_WAIT_MS) throw err;
+      await sleep(wait);
+    }
+  }
+}
+
+async function attemptRequest<T>(http: HttpOptions, method: Method, path: string, body?: unknown): Promise<T> {
   let res: Response;
   try {
     res = await http.fetch(`${http.baseUrl}/api/v2${path}`, {
@@ -43,10 +84,22 @@ export async function request<T>(
 }
 
 /** "90", "30s", "15m", "1h" or "7d" as seconds. */
-export function toSeconds(value: number | string): number {
+export function toSeconds(value: number | string, field = "expiresIn"): number {
   if (typeof value === "number") return value;
   const match = /^(\d+)\s*([smhd]?)$/.exec(value.trim());
-  if (!match) throw new DroidHubError("invalid_request", `expiresIn: can't read "${value}"; use seconds or 30s, 15m, 1h, 7d`);
+  if (!match) throw new DroidHubError("invalid_request", `${field}: can't read "${value}"; use seconds or 30s, 15m, 1h, 7d`);
   const unit = { "": 1, s: 1, m: 60, h: 3600, d: 86400 }[match[2]] ?? 1;
   return Number(match[1]) * unit;
 }
+
+/** Bytes as base64, in Node and browsers alike. */
+export function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** A path segment, escaped. */
+export const seg = (value: string) => encodeURIComponent(value);

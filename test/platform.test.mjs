@@ -1,0 +1,246 @@
+// What a server can do to a room it doesn't sit in, and what connections
+// hear about it: who's connected, changing what they may do, sending data
+// from the server, the e-stop, RPC between connections, sessions, and the
+// org (keys, invitations, members, webhooks). Needs an API key with every scope.
+import { DroidHub, DroidHubError } from "../dist/node.js";
+import { apiKey, baseUrl, check, rejects, sleep, summary, waitFor } from "./lib.mjs";
+
+const dh = new DroidHub({ key: apiKey, baseUrl });
+const cleanup = [];
+const open = [];
+
+/**
+ * Join, retrying a join that never finishes connecting. rtc-node on macOS
+ * sometimes stalls in ICE against a media server on the same machine.
+ */
+async function join(key, roomId, options) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const conn = await new DroidHub({ key, baseUrl }).room(roomId).connect(options);
+      open.push(conn);
+      return conn;
+    } catch (error) {
+      if (attempt >= 4 || error?.code !== "connect_failed") throw error;
+    }
+  }
+}
+
+/** Every message on a topic, as text, with its sender. */
+function collect(conn, topic) {
+  const got = [];
+  conn.data.on(topic, (m) => got.push({ from: m.from, text: m.text() }));
+  return got;
+}
+
+/** RGBA frames of one colour, pushed until stopped. */
+function pushFrames(video, width = 160, height = 90) {
+  const data = new Uint8Array(width * height * 4).fill(255);
+  const timer = setInterval(() => video.pushFrame({ width, height, format: "rgba", data }), 50);
+  return () => clearInterval(timer);
+}
+
+try {
+  const room = await dh.room.create({ name: "SDK platform test", hls: "off" });
+  cleanup.push(() => dh.room(room.id).delete());
+  const handle = dh.room(room.id);
+
+  /* --------------------------------------------------------- whoami */
+  const me = await dh.whoami();
+  check("dh.whoami() for an API key", me.kind === "api" && me.scopes.includes("rooms:write") && me.orgId, me.scopes?.join(" "));
+  const bobKey = await handle.keys.create({ identity: "bob", can: ["video.receive", "data.publish"], label: "bob" });
+  const asBob = await new DroidHub({ key: bobKey.streamKey, baseUrl }).whoami();
+  check("dh.whoami() for a stream key", asBob.kind === "stream" && asBob.roomId === room.id && asBob.identity === "bob" && asBob.keyId === bobKey.key.id);
+  check("dh.keys.get", (await dh.keys.get(bobKey.key.id)).label === "bob");
+  check("a new room isn't e-stopped", (await handle.get()).estop === null);
+
+  /* ----------------------------------------------- who's connected */
+  const alice = await join(apiKey, room.id, { identity: "alice", name: "Alice" });
+  const bob = await join(bobKey.streamKey, room.id);
+  const listed = await handle.participants.list();
+  check("participants.list", listed.map((p) => p.identity).sort().join() === "alice,bob", listed.map((p) => p.identity).join());
+  const bobInfo = await handle.participants.get("bob");
+  check("participants.get", bobInfo?.keyId === bobKey.key.id && bobInfo.can.join() === "video.receive,data.publish" && bobInfo.video === null);
+  check("participants.get for nobody is null", (await handle.participants.get("nobody")) === null);
+  const viaKey = await new DroidHub({ key: bobKey.streamKey, baseUrl }).room(room.id).participants.list();
+  check("a room's stream key sees who's connected", viaKey.length === 2);
+
+  /* ------------------------------------- changing what a connection may do */
+  // The media server announces a newcomer to the others about 3 s after it joins.
+  await waitFor("alice to see bob", async () => alice.participants().some((p) => p.identity === "bob"), 10000);
+  const bobCan = [];
+  bob.on("capabilities", (can) => bobCan.push(can.join()));
+  const aliceSees = [];
+  alice.on("participant.updated", (p) => aliceSees.push(`${p.identity}:${p.can.join()}`));
+  const muted = await handle.participants.update("bob", { can: ["video.receive"] });
+  check("participants.update takes data.publish away", muted.can.join() === "video.receive");
+  await waitFor("bob to hear it", async () => bobCan.includes("video.receive"));
+  check('the connection hears it ("capabilities") and its can follows', bob.can.join() === "video.receive");
+  const refused = await rejects(bob.data.send("chat", "hi"));
+  check("and the SDK stops it sending", refused?.code === "insufficient_capability");
+  await waitFor("alice to hear it", async () => aliceSees.includes("bob:video.receive"));
+  check('others hear it too ("participant.updated")', true);
+  await handle.participants.update("bob", { can: ["video.receive", "data.publish"] });
+  await waitFor("bob to get data back", async () => bob.can.includes("data.publish"));
+  const chat = collect(alice, "chat");
+  await bob.data.send("chat", "back");
+  await waitFor("bob's message", async () => chat.some((m) => m.text === "back"));
+  check("given back, it sends again", chat.find((m) => m.text === "back")?.from === "bob");
+  const fixed = await rejects(handle.participants.update("bob", { can: ["video.publish", "video.receive"] }));
+  check("video.publish can't change on a live connection", fixed?.code === "publish_fixed" && fixed.status === 409);
+  const nobody = await rejects(handle.participants.update("nobody", { can: ["video.receive"] }));
+  check("updating nobody is a 404", nobody?.code === "not_connected" && nobody.status === 404);
+
+  /* ------------------------------------------- data from the server */
+  const aliceCmd = collect(alice, "cmd");
+  const bobCmd = collect(bob, "cmd");
+  const sent = await handle.data.send("cmd", "to everyone");
+  await waitFor("the server's message", async () => aliceCmd.length && bobCmd.length);
+  check("room.data.send reaches everyone, from nobody", sent.sent && aliceCmd[0].text === "to everyone" && aliceCmd[0].from === null);
+  await handle.data.send("cmd", new Uint8Array([1, 2, 3]), { to: ["bob"] });
+  await waitFor("bob's bytes", async () => bobCmd.length === 2);
+  await sleep(300);
+  check("bytes, to one identity only", bobCmd[1].text === "\u0001\u0002\u0003" && aliceCmd.length === 1);
+
+  /* -------------------------------------------------------- RPC */
+  alice.rpc.handle("add", ({ a, b }) => a + b);
+  alice.rpc.handle("fail", () => {
+    throw new DroidHubError("no_luck", "Nothing to see here.");
+  });
+  const everything = [];
+  alice.data.on("*", (m) => everything.push(m.topic));
+  check("rpc.call gets the answer", (await bob.rpc.call("alice", "add", { a: 2, b: 3 })) === 5);
+  const failed = await rejects(bob.rpc.call("alice", "fail"));
+  check("a handler's error reaches the caller", failed?.code === "no_luck" && failed.message === "Nothing to see here.");
+  const unknown = await rejects(bob.rpc.call("alice", "nope"));
+  check("an unknown method is refused", unknown?.code === "rpc_unknown_method");
+  const silent = await rejects(bob.rpc.call("nobody", "add", {}, { timeoutMs: 500 }));
+  check("a call nobody answers times out", silent?.code === "rpc_timeout");
+  check('RPC traffic stays out of "*"', !everything.includes("dh.rpc"));
+
+  /* ------------------------------------------------------ e-stop */
+  const bobEstop = [];
+  bob.on("estop", (e) => bobEstop.push(e));
+  const latched = await handle.estop("test stop");
+  check("room.estop latches", latched.reason === "test stop" && (await handle.get()).estop?.reason === "test stop");
+  await waitFor("bob to hear the e-stop", async () => bobEstop.length === 1);
+  check('connections hear it ("estop") and see it', bob.estop?.reason === "test stop" && bobEstop[0].reason === "test stop");
+  const stopped = await rejects(bob.data.send("chat", "during"));
+  check("nobody can send while it's latched", stopped?.code === "estopped");
+  const serverStopped = await rejects(handle.data.send("cmd", "during"));
+  check("not even the server", serverStopped?.code === "estopped" && serverStopped.status === 409);
+  check("rooms list shows it", (await dh.room.list()).find((r) => r.id === room.id)?.estop?.reason === "test stop");
+  await handle.clearEstop();
+  await waitFor("bob to hear it cleared", async () => bobEstop.length === 2);
+  check("room.clearEstop clears it, and connections hear that", bob.estop === null && bobEstop[1] === null);
+  const after = collect(alice, "after");
+  await waitFor("bob's data permission back", async () => {
+    await bob.data.send("after", "ok").catch(() => {});
+    await sleep(200);
+    return after.length > 0;
+  });
+  check("data flows again after it's cleared", after[0].from === "bob");
+
+  /* ------------------------------ video.receive granted mid-connection */
+  const cam = await join(apiKey, room.id, { identity: "cam", can: ["video.publish"] });
+  const video = await cam.video.publish({ width: 160, height: 90 });
+  const stopFrames = pushFrames(video);
+  cleanup.push(async () => stopFrames());
+  const carol = await join(apiKey, room.id, { identity: "carol", can: ["data.publish"] });
+  await sleep(1500);
+  check("a connection without video.receive gets no video", carol.video.streams().length === 0);
+  const carolStream = new Promise((resolve) => carol.video.on("stream", resolve));
+  await handle.participants.update("carol", { can: ["video.receive", "data.publish"] });
+  const got = await Promise.race([carolStream, sleep(10000).then(() => null)]);
+  check("granted video.receive, it starts getting video", got?.from === "cam", got?.from);
+  if (got) {
+    const reader = got.frames()[Symbol.asyncIterator]();
+    const first = await Promise.race([reader.next(), sleep(10000).then(() => null)]);
+    await reader.return?.();
+    check("frames and all", first?.value?.width === 160);
+  }
+
+  /* ------------------------------------------------------ sessions */
+  const sessions = await waitFor("a session", async () => {
+    const list = await handle.sessions();
+    return list.length ? list : null;
+  });
+  check("room.sessions shows the live period a video stream opened", sessions[0].startedAt && sessions[0].endedAt === null);
+  check("and the room is live", (await handle.get()).status === "live");
+  stopFrames();
+
+  /* --------------------------------------------------- removing someone */
+  const bobGone = new Promise((resolve) => bob.on("disconnected", resolve));
+  await handle.participants.remove("bob");
+  await Promise.race([bobGone, sleep(8000)]);
+  check("participants.remove disconnects them", bob.state === "disconnected");
+  check("and they're gone from the list", !(await handle.participants.list()).some((p) => p.identity === "bob"));
+  const removeAgain = await rejects(handle.participants.remove("bob"));
+  check("removing someone who isn't there is a 404", removeAgain?.code === "not_connected");
+
+  /* ------------------------------------------------------------ org */
+  const org = await dh.org.get();
+  const renamed = await dh.org.update({ name: `${org.name} (renamed)` });
+  check("dh.org.update", renamed.name === `${org.name} (renamed)`);
+  await dh.org.update({ name: org.name });
+  const badSlug = await rejects(dh.org.update({ slug: "Not A Slug" }));
+  check("a bad slug is refused", badSlug?.code === "invalid_request");
+
+  const monthly = await dh.org.keys.create({ name: "SDK expiring", permissions: { rooms: ["read"] }, expiresIn: "30d" });
+  cleanup.push(() => dh.org.keys.delete(monthly.key.id));
+  const days = (new Date(monthly.key.expiresAt) - Date.now()) / 86_400_000;
+  check('org.keys.create with expiresIn "30d"', days > 29.9 && days <= 30.01, days.toFixed(2));
+  check("org.keys.get", (await dh.org.keys.get(monthly.key.id)).name === "SDK expiring");
+  const tooShort = await rejects(dh.org.keys.create({ name: "x", permissions: { rooms: ["read"] }, expiresIn: "1h" }));
+  check("an API key lasts at least a day", tooShort?.code === "invalid_request");
+
+  const email = `sdk-test-${Date.now()}@example.com`;
+  const invited = await dh.org.invitations.create({ email, role: "admin" });
+  cleanup.push(() => dh.org.invitations.cancel(invited.invitation.id));
+  check("org.invitations.create", invited.invitation.email === email && invited.invitation.role === "admin" && invited.acceptUrl.includes(`/invite/${invited.invitation.id}`));
+  check("org.invitations.list", (await dh.org.invitations.list()).some((i) => i.id === invited.invitation.id));
+  const twice = await rejects(dh.org.invitations.create({ email }));
+  check("one invitation per email at a time", twice?.code === "already_invited");
+  await dh.org.invitations.cancel(invited.invitation.id);
+  check("org.invitations.cancel", !(await dh.org.invitations.list()).some((i) => i.id === invited.invitation.id));
+
+  const owner = (await dh.org.members.list()).find((m) => m.role === "owner");
+  const ownerSafe = await rejects(dh.org.members.update(owner.userId, { role: "member" }));
+  check("owners can't be changed through the API", ownerSafe?.code === "owner_protected");
+  const narrow = await dh.org.keys.create({ name: "SDK narrow", permissions: { org: ["read", "write"] } });
+  cleanup.push(() => dh.org.keys.delete(narrow.key.id));
+  const tooNarrow = await rejects(new DroidHub({ key: narrow.apiKey, baseUrl }).org.invitations.create({ email }));
+  check("inviting takes a key with every scope", tooNarrow?.code === "insufficient_scope");
+
+  const hook = await dh.org.webhooks.create("https://example.com/droidhub-sdk-test");
+  cleanup.push(() => dh.org.webhooks.delete(hook.id));
+  const paused = await dh.org.webhooks.update(hook.id, { enabled: false });
+  check("org.webhooks.update pauses an endpoint", paused.enabled === false && (await dh.org.webhooks.list()).find((h) => h.id === hook.id)?.enabled === false);
+  const tested = await dh.org.webhooks.test(hook.id);
+  check("org.webhooks.test reports how it answered", typeof tested.ok === "boolean" && (typeof tested.status === "number" || typeof tested.error === "string"), JSON.stringify(tested));
+
+  /* -------------------------------------------------------- retries */
+  let calls = 0;
+  const flaky = new DroidHub({
+    key: apiKey,
+    baseUrl,
+    fetch: async (url, init) => {
+      calls++;
+      if (calls === 1) return new Response(JSON.stringify({ error: { code: "busy", message: "busy" } }), { status: 503 });
+      return fetch(url, init);
+    },
+  });
+  check("a read that hits a 503 is retried", (await flaky.org.get()).id === org.id && calls === 2);
+  calls = 0;
+  const write = await rejects(flaky.room.create({ name: "never", hls: "off" }));
+  check("a write isn't", write?.status === 503 && calls === 1);
+  calls = 0;
+  const once = new DroidHub({ key: apiKey, baseUrl, maxRetries: 0, fetch: async () => (calls++, new Response("", { status: 503 })) });
+  check("maxRetries: 0 turns it off", (await rejects(once.org.get()))?.status === 503 && calls === 1);
+} catch (error) {
+  check("run completed", false, String(error?.stack ?? error).slice(0, 600));
+} finally {
+  for (const conn of open) await conn.disconnect().catch(() => {});
+  for (const undo of cleanup.reverse()) await undo().catch(() => {});
+}
+await sleep(300);
+process.exit(summary() ? 1 : 0);

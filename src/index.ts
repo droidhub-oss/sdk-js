@@ -10,6 +10,7 @@ export { DroidHub } from "./client.js";
 export type { DroidHubOptions, RoomHandle, Rooms } from "./client.js";
 export { DroidHubError } from "./errors.js";
 export type {
+  ConnectionState,
   DataMessage,
   FrameSource,
   LocalVideo,
@@ -18,6 +19,9 @@ export type {
   Participant,
   RemoteVideo,
   RoomConnection,
+  RpcCallOptions,
+  RpcContext,
+  RpcHandler,
   SendOptions,
   VideoFrame,
 } from "./connection.js";
