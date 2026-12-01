@@ -36,7 +36,7 @@ try {
   const room = await dh.room.create({ name: "SDK browser test", hls: "off" });
   cleanup.push(() => dh.room(room.id).delete());
   const hostKey = await dh.room(room.id).keys.create({ identity: "host-laptop", can: ["video.publish"] });
-  const viewerKey = await dh.room(room.id).keys.create({ can: ["video.receive", "data.publish"] });
+  const viewerKey = await dh.room(room.id).keys.create({ identity: "browser-viewer", can: ["video.receive", "data.publish"] });
   const cameraKey = await dh.room(room.id).keys.create({ identity: "browser-cam", can: ["video.publish"] });
   const nodeViewerKey = await dh.room(room.id).keys.create({ identity: "node-viewer", can: ["video.receive"] });
   host = await startHost(hostKey.streamKey, room.id);

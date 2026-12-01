@@ -5,7 +5,7 @@ const log = (...parts) => window.__log.push(parts.join(" "));
 window.__log = [];
 
 window.runViewer = async (baseUrl, key, roomId) => {
-  const conn = await new DroidHub({ key, baseUrl }).room(roomId).connect({ identity: "browser-viewer" });
+  const conn = await new DroidHub({ key, baseUrl }).room(roomId).connect();
   window.__viewer = conn;
   const element = document.getElementById("v");
   const show = (stream) => {

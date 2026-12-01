@@ -23,14 +23,23 @@ try {
   check("dh.room(id).keys.list", (await dh.room(room.id).keys.list()).length === 2);
   const grant = await dh.room(room.id).grant({ identity: "inspector", can: ["data.publish"] });
   check("dh.room(id).grant returns a grant without joining", grant.transport.kind === "livekit" && grant.can.join() === "data.publish");
+  const plain = await dh.room(room.id).grant({ identity: "logger" });
+  check("an API key's connection receives and sends data unless it asks to publish", plain.can.join() === "video.receive,data.publish" && plain.video === null, plain.can.join());
+  const brief = await dh.room(room.id).keys.create({ can: ["video.receive"], expiresIn: 120 });
+  const briefGrant = await new DroidHub({ key: brief.streamKey, baseUrl }).room(room.id).grant();
+  const outlives = new Date(briefGrant.expiresAt) - new Date(brief.key.expiresAt);
+  check("a grant never outlives its key", outlives <= 0 && new Date(briefGrant.expiresAt) - Date.now() > 60_000, `${outlives} ms past the key`);
 
   /* ------------------------------------------------------ the host */
   host = await startHost(hostKey.streamKey, room.id);
   check("the host connects with its stream key and publishes its screen", host.out.includes("HOST READY host-laptop video.publish"), host.out.trim());
 
   /* ---------------------------------------------------- the viewer */
-  const viewer = await new DroidHub({ key: viewerKey.streamKey, baseUrl }).room(room.id).connect({ identity: "viewer-1" });
-  check("the viewer connects with the identity it chose", viewer.identity === "viewer-1" && viewer.can.join() === "video.receive,data.publish");
+  const chose = await rejects(new DroidHub({ key: viewerKey.streamKey, baseUrl }).room(room.id).connect({ identity: "host-laptop" }));
+  check("a stream key without an identity can't choose one", chose?.code === "identity_not_allowed" && chose.status === 403, chose?.code);
+  const viewer = await new DroidHub({ key: viewerKey.streamKey, baseUrl }).room(room.id).connect();
+  const viewerId = viewer.identity;
+  check("the viewer connects as a made-up guest", /^guest_/.test(viewerId) && viewer.can.join() === "video.receive,data.publish", viewerId);
   const left = [];
   viewer.on("participant.left", (p) => left.push(p.identity));
   const ended = [];
@@ -59,10 +68,10 @@ try {
   await waitFor("the early pointer message", async () => host.out.includes('{"x":0.1,"y":0.1,"buttons":0}'), 5000);
   check("a newcomer's first message arrives even before it's announced", true);
   // Once the host knows the viewer, every message names its sender.
-  await waitFor("the host to see the viewer", async () => host.out.includes("JOINED viewer-1"), 10000);
+  await waitFor("the host to see the viewer", async () => host.out.includes(`JOINED ${viewerId}`), 10000);
   await viewer.data.send("pointer", JSON.stringify({ x: 0.5, y: 0.25, buttons: 1 }), { reliable: false });
   await waitFor("the pointer message", async () => host.out.includes('{"x":0.5,"y":0.25,"buttons":1}'), 5000);
-  check("pointer data reaches the host, from the viewer", host.out.includes('POINTER viewer-1 {"x":0.5,"y":0.25,"buttons":1}'));
+  check("pointer data reaches the host, from the viewer", host.out.includes(`POINTER ${viewerId} {"x":0.5,"y":0.25,"buttons":1}`));
 
   const refused = await rejects(viewer.video.publish({ width: 10, height: 10 }));
   check("the SDK refuses what the connection may not do", refused instanceof DroidHubError && refused.code === "insufficient_capability", refused?.message);

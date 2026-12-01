@@ -62,7 +62,7 @@ const DEFAULT_BASE_URL = "https://platform.droidhub.cloud";
  *
  *   const dh = new DroidHub({ key: process.env.DROIDHUB_KEY });
  *   const room = await dh.room.create({ name: "Support session" });
- *   const conn = await dh.room(room.id).connect({ identity: "host" });
+ *   const conn = await dh.room(room.id).connect({ identity: "host", can: ["video.publish"] });
  */
 export class DroidHub {
   readonly room: Rooms;

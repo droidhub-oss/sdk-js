@@ -48,6 +48,7 @@ const host = await dh.room(room.id).keys.create({
   expiresIn: "1h",
 });
 const viewer = await dh.room(room.id).keys.create({
+  identity: "agent-7",
   can: ["video.receive", "data.publish"],
   expiresIn: "1h",
 });
@@ -75,7 +76,7 @@ The viewer (a browser) watches and sends pointer data:
 ```ts
 import { DroidHub } from "@droidhub/sdk";
 
-const conn = await new DroidHub({ key: viewerStreamKey }).room(roomId).connect({ identity: "agent-7" });
+const conn = await new DroidHub({ key: viewerStreamKey }).room(roomId).connect();
 
 conn.video.on("stream", (video) => video.attach(document.querySelector("video")!));
 
@@ -111,9 +112,14 @@ at once.
 | `dh.keys.revoke(keyId)` | `keys:write` | `{ key, disconnected }` |
 
 `hls` decides which video streams are recorded to HLS: `"off"`, `"main"` (the
-default) or `"all"`. `expiresIn` takes seconds or `"30m"`, `"1h"`, `"7d"`. With
-an API key, `connect` needs an `identity`; with a stream key, the key's fixed
-identity wins, and without one the SDK uses yours or makes one up.
+default) or `"all"`. `expiresIn` takes seconds or `"30m"`, `"1h"`, `"7d"`.
+
+With an API key, `connect` needs an `identity`, and the connection receives
+video and sends data unless you pass `can`: add `"video.publish"` to publish.
+A stream key connects as its fixed identity, or as a made-up guest identity
+when it has none; it can't choose one (`identity_not_allowed`), so whoever
+holds a shared key can't pose as someone else. While a room is e-stopped,
+connections can't send data until the e-stop is cleared.
 
 ### Your organisation
 
@@ -124,7 +130,7 @@ identity wins, and without one the SDK uses yours or makes one up.
 | `dh.org.members.list()` | `org:read` |
 | `dh.org.webhooks.list()` / `.create(url)` / `.delete(id)` | `webhooks:manage` |
 
-A key can't create a key with a scope it doesn't hold itself.
+A key can't create or delete a key holding a scope it doesn't hold itself.
 
 ### `RoomConnection`
 

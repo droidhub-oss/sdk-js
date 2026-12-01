@@ -38,7 +38,7 @@ export interface StreamKey {
   /** The key's first characters, to tell keys apart. */
   start: string;
   label: string | null;
-  /** Every connection made with the key gets this identity; null lets the app choose. */
+  /** Every connection made with the key gets this identity; null gives each one a made-up guest identity. */
   identity: string | null;
   can: Capability[];
   expiresAt: Timestamp | null;
@@ -96,14 +96,22 @@ export interface ConnectionGrant {
   can: Capability[];
   /** The name this connection's video is published under, when it may publish video. */
   video: string | null;
-  /** Join before this; once joined, the connection lasts until it ends. */
+  /** Join before this (never later than the stream key's expiry); once joined, the connection lasts until it ends. */
   expiresAt: Timestamp;
 }
 
 export interface ConnectOptions {
-  /** Required with an API key. With a stream key, the key's fixed identity wins. */
+  /**
+   * Required with an API key. A stream key connects as its fixed identity
+   * (a different one fails with `identity_fixed`), or as a made-up guest
+   * identity when it has none (passing one fails with `identity_not_allowed`).
+   */
   identity?: string;
-  /** Narrow what this connection may do; defaults to everything the key allows. */
+  /**
+   * What this connection may do. An API key defaults to
+   * `["video.receive", "data.publish"]`: add `"video.publish"` to publish.
+   * A stream key defaults to everything it allows.
+   */
   can?: Capability[];
   /** The name this connection's video is published under ("main" by default). */
   video?: string;
