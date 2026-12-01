@@ -20,7 +20,7 @@ async function join(key, roomId, options) {
       open.push(conn);
       return conn;
     } catch (error) {
-      if (attempt >= 4 || error?.code !== "connect_failed") throw error;
+      if (attempt >= 8 || error?.code !== "connect_failed") throw error;
     }
   }
 }
@@ -31,6 +31,46 @@ function collect(conn, topic) {
   conn.data.on(topic, (m) => got.push({ from: m.from, text: m.text() }));
   return got;
 }
+
+/** A 440 Hz tone, 10 ms frames at 48 kHz mono, pushed at real time until stopped. */
+function playTone(mic) {
+  let playing = true;
+  let t = 0;
+  const done = (async () => {
+    while (playing) {
+      const samples = new Int16Array(480);
+      for (let i = 0; i < samples.length; i++) samples[i] = Math.round(8000 * Math.sin((2 * Math.PI * 440 * (t + i)) / 48000));
+      t += samples.length;
+      await mic.pushFrame({ sampleRate: 48000, channels: 1, samples }).catch(() => (playing = false));
+    }
+  })();
+  return async () => {
+    playing = false;
+    await done;
+  };
+}
+
+/** The loudest RMS level in about `ms` of received sound. */
+async function loudness(sound, ms = 1500) {
+  let loudest = 0;
+  let first;
+  const until = Date.now() + ms;
+  for await (const frame of sound.frames()) {
+    first ??= frame;
+    let sum = 0;
+    for (const v of frame.samples) sum += v * v;
+    loudest = Math.max(loudest, Math.sqrt(sum / frame.samples.length));
+    if (Date.now() > until) break;
+  }
+  return { loudest, first };
+}
+
+const firstOf = (conn, kind, from) =>
+  new Promise((resolve) => {
+    const pick = (s) => (!from || s.from === from) && resolve(s);
+    conn[kind].streams().forEach(pick);
+    conn[kind].on("stream", pick);
+  });
 
 /** RGBA frames of one colour, pushed until stopped. */
 function pushFrames(video, width = 160, height = 90) {
@@ -158,6 +198,54 @@ try {
     await reader.return?.();
     check("frames and all", first?.value?.width === 160);
   }
+
+  /* ------------------------------------------------------------ audio */
+  const speakerKey = await handle.keys.create({ identity: "speaker", can: ["audio.publish"] });
+  const speaker = await join(speakerKey.streamKey, room.id);
+  const listener = await join(apiKey, room.id, { identity: "listener", can: ["audio.receive"] });
+  const watcher = await join(apiKey, room.id, { identity: "watcher", can: ["video.receive"] });
+  const heard = firstOf(listener, "audio", "speaker");
+  const mic = await speaker.audio.publish({ sampleRate: 48000, channels: 1 });
+  const stopTone = playTone(mic);
+  cleanup.push(stopTone);
+  const sound = await Promise.race([heard, sleep(10000).then(() => null)]);
+  check("audio.publish in Node, heard by an audio.receive connection", sound?.from === "speaker", sound?.from);
+  const level = sound ? await loudness(sound) : { loudest: 0 };
+  check("as 16-bit PCM at 48 kHz", level.first?.sampleRate === 48000 && level.first.channels === 1 && level.first.samples instanceof Int16Array);
+  check("and it's the tone, not silence", level.loudest > 2000, `RMS ${Math.round(level.loudest)}`);
+  check("a video-only connection takes no audio", watcher.audio.streams().length === 0 && watcher.video.streams().length === 1);
+  check("the API shows who may publish audio", (await handle.participants.get("speaker"))?.can.join() === "audio.publish");
+  const wrongFormat = await rejects(mic.pushFrame({ sampleRate: 16000, channels: 1, samples: new Int16Array(160) }));
+  check("frames must match the published format", wrongFormat?.code === "invalid_request");
+  await mic.mute();
+  check("mute() and muted", mic.muted === true);
+  await mic.unmute();
+
+  // Receiving follows capabilities, per kind.
+  const listenerEnded = new Promise((resolve) => listener.audio.on("ended", resolve));
+  await handle.participants.update("listener", { can: ["video.receive"] });
+  check("taking audio.receive away ends the sound", (await Promise.race([listenerEnded, sleep(8000).then(() => null)]))?.from === "speaker");
+  check("and its video arrives instead", !!(await Promise.race([firstOf(listener, "video"), sleep(8000).then(() => null)])));
+  const heardAgain = firstOf(listener, "audio", "speaker");
+  await handle.participants.update("listener", { can: ["video.receive", "audio.receive"] });
+  check("given back, the sound comes back", (await Promise.race([heardAgain, sleep(8000).then(() => null)]))?.from === "speaker");
+
+  // Muting someone from the server.
+  const speakerEnded = new Promise((resolve) => listener.audio.on("ended", resolve));
+  await handle.participants.update("speaker", { can: ["data.publish"] });
+  const silenced = await Promise.race([speakerEnded, sleep(8000).then(() => null)]);
+  check("taking audio.publish away mutes them for everyone", silenced?.from === "speaker");
+  await stopTone();
+  const refusedMic = await rejects(speaker.audio.publish({ sampleRate: 48000, channels: 1 }));
+  check("and they can't publish again", refusedMic?.code === "insufficient_capability");
+  await handle.participants.update("speaker", { can: ["audio.publish"] });
+  const back = firstOf(listener, "audio", "speaker");
+  const mic2 = await speaker.audio.publish({ sampleRate: 48000, channels: 1 });
+  const stopTone2 = playTone(mic2);
+  cleanup.push(stopTone2);
+  check("given back, they publish again", (await Promise.race([back, sleep(10000).then(() => null)]))?.from === "speaker");
+  await stopTone2();
+  await mic2.stop();
 
   /* ------------------------------------------------------ sessions */
   const sessions = await waitFor("a session", async () => {

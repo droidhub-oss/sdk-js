@@ -24,7 +24,7 @@ try {
   const grant = await dh.room(room.id).grant({ identity: "inspector", can: ["data.publish"] });
   check("dh.room(id).grant returns a grant without joining", grant.transport.kind === "livekit" && grant.can.join() === "data.publish");
   const plain = await dh.room(room.id).grant({ identity: "logger" });
-  check("an API key's connection receives and sends data unless it asks to publish", plain.can.join() === "video.receive,data.publish" && plain.video === null, plain.can.join());
+  check("an API key's connection receives and sends data unless it asks to publish", plain.can.join() === "video.receive,audio.receive,data.publish" && plain.video === null, plain.can.join());
   const brief = await dh.room(room.id).keys.create({ can: ["video.receive"], expiresIn: 120 });
   const briefGrant = await new DroidHub({ key: brief.streamKey, baseUrl }).room(room.id).grant();
   const outlives = new Date(briefGrant.expiresAt) - new Date(brief.key.expiresAt);

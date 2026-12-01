@@ -1,11 +1,15 @@
 import type * as LiveKit from "@livekit/rtc-node";
 import {
   registerTransport,
+  type AudioFormat,
+  type AudioFrame,
   type ConnectionState,
   type FrameSource,
+  type LocalAudio,
   type LocalVideo,
   type MediaTrackLike,
   type Participant,
+  type RemoteAudio,
   type RemoteVideo,
   type RoomConnection,
   type VideoFrame,
@@ -39,9 +43,9 @@ registerTransport("livekit", async (grant) => {
   // join completes, and their events would be missed otherwise.
   const connection = new NodeConnection(lk, room, grant);
   try {
-    // The media server only sends video the connection may receive, and
-    // starts sending it if video.receive is granted later.
-    await room.connect(grant.transport.url, grant.transport.token, { autoSubscribe: true, dynacast: false });
+    // The connection subscribes to each kind it may receive (subscriptions()),
+    // and follows its capabilities when they change.
+    await room.connect(grant.transport.url, grant.transport.token, { autoSubscribe: false, dynacast: false });
   } catch (err) {
     throw new DroidHubError("connect_failed", `Couldn't join the room: ${String(err)}`);
   }
@@ -51,11 +55,13 @@ registerTransport("livekit", async (grant) => {
 
 class NodeConnection implements RoomConnection {
   readonly video: RoomConnection["video"];
+  readonly audio: RoomConnection["audio"];
   readonly data: RoomConnection["data"];
   readonly rpc: RoomConnection["rpc"];
 
   private readonly core: ConnectionCore;
   private readonly remote = new Map<string, RemoteVideo>();
+  private readonly sounds = new Map<string, RemoteAudio>();
 
   constructor(
     private readonly lk: LK,
@@ -74,7 +80,7 @@ class NodeConnection implements RoomConnection {
     room.on(E.ParticipantConnected, (p) => core.events.emit("participant.joined", this.toParticipant(p)));
     room.on(E.ParticipantDisconnected, (p) => core.events.emit("participant.left", this.toParticipant(p)));
     room.on(E.ParticipantMetadataChanged, (metadata, p) => {
-      if (p.identity === core.identity) core.ownMetadata(metadata);
+      if (p.identity === core.identity) core.ownGrant(metadata);
       else core.events.emit("participant.updated", participantFrom(p.identity, p.name, metadata));
     });
     room.on(E.RoomMetadataChanged, (metadata) => core.roomMetadata(metadata));
@@ -86,21 +92,40 @@ class NodeConnection implements RoomConnection {
     room.on(E.DataReceived, (payload, participant, _kind, topic) => {
       core.receive(dataMessage(topic ?? "", participant?.identity ?? null, payload));
     });
+    room.on(E.TrackPublished, (publication) => {
+      if (this.wants(publication.kind)) publication.setSubscribed(true);
+    });
     room.on(E.TrackSubscribed, (track, publication, participant) => {
       if (track.kind === lk.TrackKind.KIND_VIDEO) this.addVideo(track, publication, participant);
+      else if (track.kind === lk.TrackKind.KIND_AUDIO) this.addAudio(track, publication, participant);
     });
     room.on(E.TrackUnsubscribed, (_track, publication, participant) => {
       const key = publication.sid ?? participant.identity;
       const video = this.remote.get(key);
-      if (!video) return;
-      this.remote.delete(key);
-      core.videos.emit("ended", video);
+      if (video) {
+        this.remote.delete(key);
+        core.videos.emit("ended", video);
+      }
+      const sound = this.sounds.get(key);
+      if (sound) {
+        this.sounds.delete(key);
+        core.audios.emit("ended", sound);
+      }
     });
+    core.events.on("capabilities", () => this.subscriptions());
 
     this.video = {
       publish: (input) => this.publishVideo(input, grant.video ?? "main"),
       streams: () => [...this.remote.values()],
       on: (event, handler) => core.videos.on(event, handler),
+    };
+    this.audio = {
+      publish: (input) => this.publishAudio(input),
+      streams: () => [...this.sounds.values()],
+      blocked: false,
+      unblock: async () => {},
+      on: (event: string, handler: (value: never) => void) =>
+        core.audios.on(event, handler as (value: RemoteAudio | boolean) => void),
     };
     this.data = {
       send: (topic, payload, options) => core.send(topic, payload, options),
@@ -129,15 +154,36 @@ class NodeConnection implements RoomConnection {
     return [...this.room.remoteParticipants.values()].map((p) => this.toParticipant(p));
   }
 
-  /** The join finished: take in the room's state and any video subscribed before its events came. */
+  /** Whether this connection takes a track of this kind. */
+  private wants(kind: LiveKit.TrackKind | undefined): boolean {
+    const { KIND_VIDEO, KIND_AUDIO } = this.lk.TrackKind;
+    if (kind === KIND_VIDEO) return this.core.can.includes("video.receive");
+    if (kind === KIND_AUDIO) return this.core.can.includes("audio.receive");
+    return false;
+  }
+
+  /** Subscribe to every track of a kind this connection may receive, and only those. */
+  private subscriptions(): void {
+    for (const participant of this.room.remoteParticipants.values()) {
+      for (const publication of participant.trackPublications.values()) {
+        const wanted = this.wants(publication.kind);
+        if (wanted !== !!publication.track) publication.setSubscribed(wanted);
+      }
+    }
+  }
+
+  /** The join finished: take in the room's state, subscribe, and pick up anything already subscribed. */
   joined(): void {
     this.core.roomMetadata(this.room.metadata, true);
-    this.core.ownMetadata(this.room.localParticipant?.metadata);
+    this.core.ownGrant(this.room.localParticipant?.metadata);
+    this.subscriptions();
     for (const participant of this.room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
         const track = publication.track;
         if (track && track.kind === this.lk.TrackKind.KIND_VIDEO) {
           this.addVideo(track as LiveKit.RemoteTrack, publication, participant);
+        } else if (track && track.kind === this.lk.TrackKind.KIND_AUDIO) {
+          this.addAudio(track as LiveKit.RemoteTrack, publication, participant);
         }
       }
     }
@@ -154,6 +200,84 @@ class NodeConnection implements RoomConnection {
     const video = this.remoteVideo(track, owner.identity, owner.video ?? publication.name ?? "main");
     this.remote.set(key, video);
     this.core.videos.emit("stream", video);
+  }
+
+  private addAudio(
+    track: LiveKit.RemoteTrack,
+    publication: LiveKit.RemoteTrackPublication,
+    participant: LiveKit.RemoteParticipant
+  ): void {
+    const key = publication.sid ?? participant.identity;
+    if (this.sounds.has(key)) return;
+    const { lk } = this;
+    const sound: RemoteAudio = {
+      from: participant.identity,
+      async *frames(format?: Partial<AudioFormat>): AsyncIterable<AudioFrame> {
+        // Stopping the loop early cancels the native stream.
+        const reader = new lk.AudioStream(track, format?.sampleRate ?? 48000, format?.channels ?? 1).getReader();
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) return;
+            yield { sampleRate: value.sampleRate, channels: value.channels, samples: value.data };
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+      },
+      attach() {
+        throw new DroidHubError("unsupported", "attach() plays sound in a browser; in Node, read frames().");
+      },
+    };
+    this.sounds.set(key, sound);
+    this.core.audios.emit("stream", sound);
+  }
+
+  private async publishAudio(input: AudioFormat | MediaTrackLike | "microphone"): Promise<LocalAudio> {
+    requireCapability(this.can, "audio.publish");
+    if (typeof input === "string" || !("sampleRate" in input) || !("channels" in input)) {
+      throw new DroidHubError(
+        "invalid_request",
+        "In Node, publish raw sound: audio.publish({ sampleRate, channels }), then pushFrame() for each frame."
+      );
+    }
+    const { lk } = this;
+    const { sampleRate, channels } = input;
+    const source = new lk.AudioSource(sampleRate, channels);
+    const track = lk.LocalAudioTrack.createAudioTrack("audio", source);
+    const publication = await this.local.publishTrack(
+      track,
+      new lk.TrackPublishOptions({ source: lk.TrackSource.SOURCE_MICROPHONE })
+    );
+    let muted = false;
+    return {
+      get muted() {
+        return muted;
+      },
+      pushFrame: async (frame: AudioFrame) => {
+        if (frame.sampleRate !== sampleRate || frame.channels !== channels) {
+          throw new DroidHubError(
+            "invalid_request",
+            `This audio was published as ${sampleRate} Hz, ${channels} channel(s); push frames in that format.`
+          );
+        }
+        if (muted) return;
+        await source.captureFrame(
+          new lk.AudioFrame(frame.samples, sampleRate, channels, Math.floor(frame.samples.length / channels))
+        );
+      },
+      mute: async () => {
+        muted = true;
+        source.clearQueue();
+      },
+      unmute: async () => {
+        muted = false;
+      },
+      stop: async () => {
+        if (publication.sid) await this.local.unpublishTrack(publication.sid);
+        await source.close().catch(() => {});
+      },
+    };
   }
 
   on(event: string, handler: (value: never) => void): () => void {

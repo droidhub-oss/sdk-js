@@ -4,7 +4,15 @@
 import { DroidHub } from "../dist/node.js";
 
 const [baseUrl, key, roomId] = process.argv.slice(2);
-const host = await new DroidHub({ key, baseUrl }).room(roomId).connect();
+// rtc-node on macOS sometimes stalls in ICE against a media server on the same machine: try again.
+let host;
+for (let attempt = 1; !host; attempt++) {
+  try {
+    host = await new DroidHub({ key, baseUrl }).room(roomId).connect();
+  } catch (error) {
+    if (attempt >= 8 || error?.code !== "connect_failed") throw error;
+  }
+}
 
 const width = 320;
 const height = 180;

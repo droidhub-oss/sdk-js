@@ -1,18 +1,28 @@
 import type * as LiveKit from "livekit-client";
 import {
   registerTransport,
+  type AudioFormat,
   type ConnectionState,
   type FrameSource,
+  type LocalAudio,
   type LocalVideo,
+  type MediaElementLike,
   type MediaTrackLike,
   type Participant,
+  type RemoteAudio,
   type RemoteVideo,
   type RoomConnection,
   type VideoFrame,
 } from "../connection.js";
 import { DroidHubError } from "../errors.js";
 import type { Capability, ConnectionGrant, EstopState } from "../types.js";
-import { ConnectionCore, dataMessage, participantFrom, requireCapability } from "./shared.js";
+import {
+  ConnectionCore,
+  dataMessage,
+  participantFrom,
+  requireCapability,
+  type MediaPermission,
+} from "./shared.js";
 
 /**
  * LiveKit (WebRTC) in the browser, through livekit-client. Loaded only when
@@ -34,15 +44,16 @@ async function loadLiveKit(): Promise<LK> {
 
 registerTransport("livekit", async (grant) => {
   const lk = await loadLiveKit();
-  // Small video elements pull small video.
-  const room = new lk.Room({ adaptiveStream: true });
+  // Small video elements pull small video. Tracks the app hands in stay the
+  // app's: unpublishing (ours or the server's) never stops them.
+  const room = new lk.Room({ adaptiveStream: true, stopLocalTrackOnUnpublish: false });
   // Listen before joining: tracks already in the room are subscribed while
   // connect() runs, and their events would be missed otherwise.
   const connection = new BrowserConnection(lk, room, grant);
   try {
-    // The media server only sends video the connection may receive, and
-    // starts sending it if video.receive is granted later.
-    await room.connect(grant.transport.url, grant.transport.token, { autoSubscribe: true });
+    // The connection subscribes to each kind it may receive (subscriptions()),
+    // and follows its capabilities when they change.
+    await room.connect(grant.transport.url, grant.transport.token, { autoSubscribe: false });
   } catch (err) {
     throw new DroidHubError("connect_failed", `Couldn't join the room: ${String(err)}`);
   }
@@ -52,11 +63,15 @@ registerTransport("livekit", async (grant) => {
 
 class BrowserConnection implements RoomConnection {
   readonly video: RoomConnection["video"];
+  readonly audio: RoomConnection["audio"];
   readonly data: RoomConnection["data"];
   readonly rpc: RoomConnection["rpc"];
 
   private readonly core: ConnectionCore;
   private readonly remote = new Map<string, RemoteVideo>();
+  private readonly sounds = new Map<string, RemoteAudio>();
+  /** Tracks the SDK captured itself ("camera", "screen", "microphone"), by publication: it stops them. */
+  private readonly captured = new Map<string, MediaStreamTrack>();
 
   constructor(
     lk: LK,
@@ -77,8 +92,13 @@ class BrowserConnection implements RoomConnection {
     room.on(E.ParticipantDisconnected, (p) => core.events.emit("participant.left", this.toParticipant(p)));
     // The handler's first argument is the old metadata here; read the new one off the participant.
     room.on(E.ParticipantMetadataChanged, (_previous, p) => {
-      if (p.identity === core.identity) core.ownMetadata(p.metadata);
+      if (p.identity === core.identity) core.ownGrant(p.metadata, permissionOf(p));
       else core.events.emit("participant.updated", participantFrom(p.identity, p.name, p.metadata));
+    });
+    // livekit-client applies a new grant's metadata before its permissions, and
+    // won't publish until they arrive: capabilities wait for both.
+    room.on(E.ParticipantPermissionsChanged, (_previous, p) => {
+      if (p.identity === core.identity) core.ownGrant(p.metadata, permissionOf(p));
     });
     room.on(E.RoomMetadataChanged, (metadata) => core.roomMetadata(metadata));
     room.on(E.Reconnecting, () => core.link("reconnecting"));
@@ -89,20 +109,51 @@ class BrowserConnection implements RoomConnection {
     room.on(E.DataReceived, (payload, participant, _kind, topic, _encryption, senderIdentity) => {
       core.receive(dataMessage(topic ?? "", participant?.identity ?? (senderIdentity || null), payload));
     });
+    room.on(E.TrackPublished, (publication) => {
+      if (this.wants(publication.kind)) publication.setSubscribed(true);
+    });
     room.on(E.TrackSubscribed, (track, publication, participant) => {
       if (track.kind === lk.Track.Kind.Video) this.addVideo(track, publication, participant);
+      else if (track.kind === lk.Track.Kind.Audio) this.addAudio(track, publication, participant);
     });
     room.on(E.TrackUnsubscribed, (_track, publication) => {
       const video = this.remote.get(publication.trackSid);
-      if (!video) return;
-      this.remote.delete(publication.trackSid);
-      core.videos.emit("ended", video);
+      if (video) {
+        this.remote.delete(publication.trackSid);
+        core.videos.emit("ended", video);
+      }
+      const sound = this.sounds.get(publication.trackSid);
+      if (sound) {
+        this.sounds.delete(publication.trackSid);
+        core.audios.emit("ended", sound);
+      }
     });
+    // Unpublished, by us or by the server (taking a capability away): release
+    // the camera or microphone if the SDK opened it.
+    room.on(E.LocalTrackUnpublished, (publication) => {
+      const track = this.captured.get(publication.trackSid);
+      if (!track) return;
+      this.captured.delete(publication.trackSid);
+      track.stop();
+    });
+    // Browsers hold sound back until the user interacts with the page.
+    room.on(E.AudioPlaybackStatusChanged, (playing: boolean) => core.audios.emit("blocked", !playing));
+    core.events.on("capabilities", () => this.subscriptions());
 
     this.video = {
       publish: (input) => this.publishVideo(lk, input, grant.video ?? "main"),
       streams: () => [...this.remote.values()],
       on: (event, handler) => core.videos.on(event, handler),
+    };
+    this.audio = {
+      publish: (input) => this.publishAudio(lk, input),
+      streams: () => [...this.sounds.values()],
+      get blocked() {
+        return !room.canPlaybackAudio;
+      },
+      unblock: () => room.startAudio(),
+      on: (event: string, handler: (value: never) => void) =>
+        core.audios.on(event, handler as (value: RemoteAudio | boolean) => void),
     };
     this.data = {
       send: (topic, payload, options) => core.send(topic, payload, options),
@@ -131,15 +182,54 @@ class BrowserConnection implements RoomConnection {
     return [...this.room.remoteParticipants.values()].map((p) => this.toParticipant(p));
   }
 
-  /** The join finished: take in the room's state and any video subscribed before its events came. */
-  joined(): void {
-    this.core.roomMetadata(this.room.metadata, true);
-    this.core.ownMetadata(this.room.localParticipant.metadata);
+  /** Whether this connection takes a track of this kind. */
+  private wants(kind: string): boolean {
+    if (kind === "video") return this.core.can.includes("video.receive");
+    if (kind === "audio") return this.core.can.includes("audio.receive");
+    return false;
+  }
+
+  /** Subscribe to every track of a kind this connection may receive, and only those. */
+  private subscriptions(): void {
     for (const participant of this.room.remoteParticipants.values()) {
-      for (const publication of participant.videoTrackPublications.values()) {
-        if (publication.isSubscribed && publication.track) this.addVideo(publication.track, publication, participant);
+      for (const publication of participant.trackPublications.values()) {
+        const wanted = this.wants(publication.kind);
+        if (wanted !== publication.isSubscribed) publication.setSubscribed(wanted);
       }
     }
+  }
+
+  /** The join finished: take in the room's state, subscribe, and pick up anything already subscribed. */
+  joined(): void {
+    this.core.roomMetadata(this.room.metadata, true);
+    this.core.ownGrant(this.room.localParticipant.metadata, permissionOf(this.room.localParticipant));
+    this.subscriptions();
+    for (const participant of this.room.remoteParticipants.values()) {
+      for (const publication of participant.trackPublications.values()) {
+        if (!publication.isSubscribed || !publication.track) continue;
+        if (publication.kind === "video") this.addVideo(publication.track, publication, participant);
+        else if (publication.kind === "audio") this.addAudio(publication.track, publication, participant);
+      }
+    }
+  }
+
+  private addAudio(
+    track: LiveKit.RemoteTrack,
+    publication: LiveKit.RemoteTrackPublication,
+    participant: LiveKit.RemoteParticipant
+  ): void {
+    if (this.sounds.has(publication.trackSid)) return;
+    const sound: RemoteAudio = {
+      from: participant.identity,
+      track: track.mediaStreamTrack,
+      attach: (element) => (element ? track.attach(element as HTMLMediaElement) : track.attach()) as MediaElementLike,
+      // eslint-disable-next-line require-yield
+      async *frames() {
+        throw new DroidHubError("unsupported", "frames() is for Node; in a browser, attach() the sound to an element.");
+      },
+    };
+    this.sounds.set(publication.trackSid, sound);
+    this.core.audios.emit("stream", sound);
   }
 
   private addVideo(
@@ -167,6 +257,47 @@ class BrowserConnection implements RoomConnection {
     return participantFrom(p.identity, p.name, p.metadata);
   }
 
+  private async publishAudio(lk: LK, input: AudioFormat | MediaTrackLike | "microphone"): Promise<LocalAudio> {
+    requireCapability(this.can, "audio.publish");
+    // "microphone" asks the user for a track, which this audio then owns.
+    const owned = input === "microphone" ? await captureTrack("microphone") : null;
+    const track = owned ?? input;
+    if (typeof track === "string" || !("kind" in track) || track.kind !== "audio") {
+      throw new DroidHubError(
+        "invalid_request",
+        'In a browser, publish an audio MediaStreamTrack, or "microphone" to ask the user for one.'
+      );
+    }
+    let publication: LiveKit.LocalTrackPublication;
+    try {
+      publication = await this.room.localParticipant.publishTrack(track as MediaStreamTrack, {
+        source: lk.Track.Source.Microphone,
+      });
+    } catch (err) {
+      owned?.stop();
+      throw err;
+    }
+    if (owned) this.captured.set(publication.trackSid, owned);
+    return {
+      get muted() {
+        return publication.isMuted;
+      },
+      async pushFrame() {
+        throw new DroidHubError("unsupported", "pushFrame() is for Node; in a browser, publish a MediaStreamTrack.");
+      },
+      mute: async () => {
+        await publication.mute();
+      },
+      unmute: async () => {
+        await publication.unmute();
+      },
+      stop: async () => {
+        if (publication.track) await this.room.localParticipant.unpublishTrack(publication.track, false);
+        owned?.stop();
+      },
+    };
+  }
+
   private async publishVideo(
     lk: LK,
     input: FrameSource | MediaTrackLike | "camera" | "screen",
@@ -192,13 +323,14 @@ class BrowserConnection implements RoomConnection {
       owned?.stop();
       throw err;
     }
+    if (owned) this.captured.set(publication.trackSid, owned);
     return {
       name,
       pushFrame() {
         throw new DroidHubError("unsupported", "pushFrame() is for Node; in a browser, publish a MediaStreamTrack.");
       },
       stop: async () => {
-        if (publication.track) await this.room.localParticipant.unpublishTrack(publication.track);
+        if (publication.track) await this.room.localParticipant.unpublishTrack(publication.track, false);
         owned?.stop();
       },
     };
@@ -220,15 +352,35 @@ class BrowserConnection implements RoomConnection {
   }
 }
 
-/** A video track from the user's camera or screen. */
-async function captureTrack(source: "camera" | "screen"): Promise<MediaStreamTrack> {
+/** The media server's current permission for a participant, as the core reads it. */
+function permissionOf(participant: LiveKit.Participant): MediaPermission | undefined {
+  const permission = participant.permissions;
+  if (!permission) return undefined;
+  const sources = permission.canPublishSources ?? [];
+  return {
+    canPublish: permission.canPublish,
+    canSubscribe: permission.canSubscribe,
+    // TrackSource: 1 camera, 2 microphone (protocol numbering).
+    sources:
+      sources.length === 0
+        ? "all"
+        : sources.map((s) => (Number(s) === 1 ? "camera" : Number(s) === 2 ? "microphone" : "other")),
+  };
+}
+
+/** A track from the user's camera, screen or microphone. */
+async function captureTrack(source: "camera" | "screen" | "microphone"): Promise<MediaStreamTrack> {
   const media = globalThis.navigator?.mediaDevices;
-  if (!media) throw new DroidHubError("unsupported", "This page can't capture video (it needs a secure context).");
+  if (!media) throw new DroidHubError("unsupported", `This page can't capture the ${source} (it needs a secure context).`);
   try {
     const stream =
-      source === "camera" ? await media.getUserMedia({ video: true }) : await media.getDisplayMedia({ video: true });
-    const [track] = stream.getVideoTracks();
-    if (!track) throw new Error("no video track");
+      source === "camera"
+        ? await media.getUserMedia({ video: true })
+        : source === "microphone"
+          ? await media.getUserMedia({ audio: true })
+          : await media.getDisplayMedia({ video: true });
+    const [track] = source === "microphone" ? stream.getAudioTracks() : stream.getVideoTracks();
+    if (!track) throw new Error(`no ${source} track`);
     return track;
   } catch (err) {
     throw new DroidHubError("capture_failed", `Couldn't capture the ${source}: ${String(err)}`);

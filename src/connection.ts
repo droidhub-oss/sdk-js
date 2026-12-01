@@ -78,6 +78,49 @@ export interface RpcContext {
  */
 export type RpcHandler = (payload: any, context: RpcContext) => unknown | Promise<unknown>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
+/** One chunk of sound: 16-bit PCM, interleaved when there are several channels. */
+export interface AudioFrame {
+  sampleRate: number;
+  channels: number;
+  /** channels × samples-per-channel values. */
+  samples: Int16Array;
+}
+
+/** In Node, publish raw sound: say its format, then push frames in it. */
+export interface AudioFormat {
+  sampleRate: number;
+  channels: number;
+}
+
+/** The sound this connection publishes. */
+export interface LocalAudio {
+  /**
+   * Node: send one frame, in the format given at publish. Resolves once it's
+   * queued: await it to pace a file or a generator at real time.
+   */
+  pushFrame(frame: AudioFrame): Promise<void>;
+  /** Stop sending sound without unpublishing. In Node, frames pushed meanwhile are dropped. */
+  mute(): Promise<void>;
+  unmute(): Promise<void>;
+  readonly muted: boolean;
+  stop(): Promise<void>;
+}
+
+/** Someone else's sound, received in this room. */
+export interface RemoteAudio {
+  /** Identity of the connection publishing it. */
+  readonly from: string;
+  /** Node: the sound as it arrives, as 16-bit PCM. Default: 48000 Hz, mono. */
+  frames(format?: Partial<AudioFormat>): AsyncIterable<AudioFrame>;
+  /**
+   * Browser: play it through an <audio> element. Without one, an element is
+   * made and returned: add it to the page.
+   */
+  attach(element?: MediaElementLike): MediaElementLike;
+  /** Browser: the underlying MediaStreamTrack. */
+  readonly track?: MediaTrackLike;
+}
+
 /** The video this connection publishes. */
 export interface LocalVideo {
   readonly name: string;
@@ -125,6 +168,25 @@ export interface RoomConnection {
     /** Video received so far that's still being published. Needs video.receive. */
     streams(): RemoteVideo[];
     on(event: "stream" | "ended", handler: (video: RemoteVideo) => void): Off;
+  };
+
+  readonly audio: {
+    /**
+     * Publish this connection's sound: an AudioFormat in Node, then
+     * pushFrame(); in a browser "microphone" to ask the user, or an audio
+     * MediaStreamTrack. Needs audio.publish.
+     */
+    publish(input: AudioFormat | MediaTrackLike | "microphone"): Promise<LocalAudio>;
+    /** Sound received so far that's still being published. Needs audio.receive. */
+    streams(): RemoteAudio[];
+    /**
+     * Browser: true while the page may not play sound yet. Browsers wait for
+     * the user to interact; call unblock() from a click. Always false in Node.
+     */
+    readonly blocked: boolean;
+    unblock(): Promise<void>;
+    on(event: "stream" | "ended", handler: (audio: RemoteAudio) => void): Off;
+    on(event: "blocked", handler: (blocked: boolean) => void): Off;
   };
 
   readonly data: {

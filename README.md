@@ -1,8 +1,8 @@
 # @droidhub/sdk
 
-Connect any app to a DroidHub room. Send video into it and receive video out
-of it, send and receive real-time data, and manage rooms, keys and your
-organisation. What the video and the data mean is up to your app: a remote
+Connect any app to a DroidHub room. Send video and audio into it and receive
+them out of it, send and receive real-time data, and manage rooms, keys and
+your organisation. What the video and the data mean is up to your app: a remote
 desktop sends its screen and takes pointer data, a robot sends its cameras and
 takes drive commands, a sensor rig sends telemetry.
 
@@ -27,8 +27,8 @@ Every client takes one key, and its permissions decide what works.
   Keep it on your server.
 - **Stream key** (`dh_sk_…`): bound to one room, optionally to one identity,
   optionally with an expiry. It says what a connection may do:
-  `video.publish`, `video.receive`, `data.publish`. Everyone in a room receives
-  its data. Mint stream keys on your server and hand them to the apps that
+  `video.publish`, `video.receive`, `audio.publish`, `audio.receive`,
+  `data.publish`. Everyone in a room receives its data. Mint stream keys on your server and hand them to the apps that
   connect. Revoke one and whoever holds it is disconnected and can't connect
   again.
 
@@ -89,6 +89,47 @@ screenElement.addEventListener("pointermove", (e) => {
 
 When the session ends, `await dh.keys.revoke(host.key.id)` disconnects the host
 at once.
+
+## Sound
+
+Talking needs `audio.publish`; listening needs `audio.receive`. In a browser:
+
+```ts
+const conn = await new DroidHub({ key: streamKey }).room(roomId).connect();
+
+const mic = await conn.audio.publish("microphone");
+conn.audio.on("stream", (sound) => document.body.append(sound.attach()));
+// Browsers hold sound back until the user interacts with the page.
+if (conn.audio.blocked) playButton.onclick = () => conn.audio.unblock();
+
+muteButton.onclick = () => (mic.muted ? mic.unmute() : mic.mute());
+```
+
+In Node, sound is 16-bit PCM in and out, for speech synthesis, transcription
+or recording:
+
+```ts
+const speaker = await conn.audio.publish({ sampleRate: 48000, channels: 1 });
+for await (const samples of synthesize(text)) {
+  await speaker.pushFrame({ sampleRate: 48000, channels: 1, samples }); // Int16Array, paced in real time
+}
+
+conn.audio.on("stream", async (sound) => {
+  for await (const frame of sound.frames()) transcribe(frame.samples); // 48 kHz mono by default
+});
+```
+
+Tracks you pass in stay yours: `stop()`, or a mute from your server,
+unpublishes them but never stops them, so you can publish the same track
+again. The SDK stops only what it opened itself (`"microphone"`, `"camera"`,
+`"screen"`).
+
+Your server mutes someone by taking `audio.publish` away with
+`room.participants.update`. Publishing is enforced per kind by the media
+server; receiving is one permission per connection, so `video.receive` and
+`audio.receive` choose what a connection takes rather than wall the two off. A
+connection that publishes video and audio is one video stream, and HLS records
+its sound with it.
 
 ## One driver at a time
 
@@ -172,14 +213,16 @@ turns it off).
 default) or `"all"`. `expiresIn` takes seconds or `"30m"`, `"1h"`, `"7d"`.
 
 With an API key, `connect` needs an `identity`, and the connection receives
-video and sends data unless you pass `can`: add `"video.publish"` to publish.
+video and audio and sends data unless you pass `can`: add `"video.publish"` or
+`"audio.publish"` to publish.
 A stream key connects as its fixed identity, or as a made-up guest identity
 when it has none; it can't choose one (`identity_not_allowed`), so whoever
 holds a shared key can't pose as someone else. While a room is e-stopped,
 connections can't send data until the e-stop is cleared.
 
 `participants.update` changes what a live connection may do without it
-reconnecting: `video.receive` and `data.publish` turn on or off at once.
+reconnecting: receiving, `audio.publish` (to mute someone) and `data.publish`
+turn on or off at once.
 `video.publish` stays as the connection was granted (`publish_fixed`), and only
 connections made through API v2 can change (`not_updatable`). `remove`
 disconnects someone; revoke their key to keep them out. `data.send` sends from
@@ -214,6 +257,9 @@ yourself. An organisation can have 100 invitations waiting. `webhooks.test(id)` 
 | Member | |
 |---|---|
 | `video.publish(source)` | Node: `{ width, height }`, then `pushFrame({ width, height, format: "rgba", data })`. Browser: a video `MediaStreamTrack`, or `"camera"` / `"screen"` to ask the user for one. Needs `video.publish`. The video goes out under the name given at `connect` (`video`, default `"main"`). |
+| `audio.publish(source)` | Node: `{ sampleRate, channels }`, then `await pushFrame({ sampleRate, channels, samples })` with 16-bit PCM (`Int16Array`, interleaved). Browser: `"microphone"` or an audio `MediaStreamTrack`. Needs `audio.publish`. Returns `mute()`, `unmute()`, `muted`, `stop()`. |
+| `audio.on("stream" \| "ended", handler)`, `audio.streams()` | Other connections' sound. Node: `for await (const frame of sound.frames({ sampleRate?, channels? }))`. Browser: `sound.attach()` returns an `<audio>` to add to the page. Needs `audio.receive`. |
+| `audio.blocked`, `audio.unblock()`, `audio.on("blocked", handler)` | Browser: whether the page may play sound yet; call `unblock()` from a click. |
 | `video.on("stream" \| "ended", handler)`, `video.streams()` | Other connections' video. Node: `for await (const frame of video.frames())` gives RGBA frames. Browser: `video.attach(element)`. Needs `video.receive`. |
 | `data.send(topic, payload, { reliable?, to? })` | `payload` is a string or bytes. Reliable messages arrive in order; lossy ones are faster and may drop. Needs `data.publish`; fails with `estopped` while the room is e-stopped. |
 | `data.on(topic \| "*", handler)` | `message.topic`, `.from`, `.bytes`, `.text()`, `.json()`. |

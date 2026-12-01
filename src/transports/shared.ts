@@ -3,6 +3,7 @@ import type {
   ConnectionState,
   DataMessage,
   Participant,
+  RemoteAudio,
   RemoteVideo,
   RpcCallOptions,
   RpcHandler,
@@ -215,6 +216,31 @@ class Rpc {
 
 /* ---------------------------------------------------------- connection */
 
+/** What the media server lets this connection do right now, when the transport can say. */
+export type MediaPermission = {
+  canPublish: boolean;
+  /** Sources it may publish; "all" when the server doesn't narrow them. */
+  sources: Array<"camera" | "microphone" | "other"> | "all";
+  canSubscribe: boolean;
+};
+
+/** Whether the media server already allows a capability. data.publish isn't checked: an e-stop withholds it. */
+function permits(permission: MediaPermission, capability: Capability): boolean {
+  const source = (name: "camera" | "microphone") =>
+    permission.canPublish && (permission.sources === "all" || permission.sources.includes(name));
+  switch (capability) {
+    case "video.publish":
+      return source("camera");
+    case "audio.publish":
+      return source("microphone");
+    case "video.receive":
+    case "audio.receive":
+      return permission.canSubscribe;
+    default:
+      return true;
+  }
+}
+
 /**
  * What every transport's connection keeps the same way: its capabilities,
  * the room's e-stop, the link state, events, data routing and RPC. The
@@ -230,6 +256,7 @@ export class ConnectionCore {
   readonly events = new Hub<unknown>();
   readonly messages = new Hub<DataMessage>();
   readonly videos = new Hub<RemoteVideo>();
+  readonly audios = new Hub<RemoteAudio | boolean>();
   readonly rpc: { call: Rpc["call"]; handle: Rpc["handle"] };
   private readonly rpcLayer: Rpc;
 
@@ -268,10 +295,17 @@ export class ConnectionCore {
     this.messages.emit("*", message);
   }
 
-  /** This connection's own metadata changed: its grant may have. */
-  ownMetadata(metadata: string | undefined): void {
-    const can = grantedCan(metadata);
-    if (!can || (can.length === this.can.length && can.every((c) => this.can.includes(c)))) return;
+  /**
+   * This connection's grant (from its metadata) or its media permission
+   * changed. A capability counts once the media server allows it too, so
+   * "capabilities" never announces something publish() would still be
+   * refused; taking one away counts at once.
+   */
+  ownGrant(metadata: string | undefined, permission?: MediaPermission): void {
+    const granted = grantedCan(metadata);
+    if (!granted) return;
+    const can = permission ? granted.filter((c) => permits(permission, c)) : granted;
+    if (can.length === this.can.length && can.every((c) => this.can.includes(c))) return;
     this.can = can;
     this.events.emit("capabilities", can);
   }

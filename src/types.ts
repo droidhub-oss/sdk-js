@@ -1,5 +1,10 @@
-/** What a connection to a room may do. Everyone in a room receives its data. */
-export type Capability = "video.publish" | "video.receive" | "data.publish";
+/**
+ * What a connection to a room may do. Everyone in a room receives its data.
+ * Publishing is enforced per kind; receiving is one permission on the media
+ * server, so video.receive and audio.receive choose what a connection takes
+ * rather than wall video and audio off from each other.
+ */
+export type Capability = "video.publish" | "video.receive" | "audio.publish" | "audio.receive" | "data.publish";
 
 /** Which video streams HLS records: none, the main one, or all of them. */
 export type HlsMode = "off" | "main" | "all";
@@ -214,8 +219,9 @@ export interface ConnectOptions {
   identity?: string;
   /**
    * What this connection may do. An API key defaults to
-   * `["video.receive", "data.publish"]`: add `"video.publish"` to publish.
-   * A stream key defaults to everything it allows.
+   * `["video.receive", "audio.receive", "data.publish"]`: add
+   * `"video.publish"` or `"audio.publish"` to publish. A stream key defaults
+   * to everything it allows.
    */
   can?: Capability[];
   /** The name this connection's video is published under ("main" by default). */

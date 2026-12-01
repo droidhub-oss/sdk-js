@@ -10,13 +10,17 @@ export { DroidHub } from "./client.js";
 export type { DroidHubOptions, RoomHandle, Rooms } from "./client.js";
 export { DroidHubError } from "./errors.js";
 export type {
+  AudioFormat,
+  AudioFrame,
   ConnectionState,
   DataMessage,
   FrameSource,
+  LocalAudio,
   LocalVideo,
   MediaElementLike,
   MediaTrackLike,
   Participant,
+  RemoteAudio,
   RemoteVideo,
   RoomConnection,
   RpcCallOptions,
