@@ -184,6 +184,16 @@ export interface WebhookEventMap {
   "camera.connected": { streamId: string; camera: string; identity: string };
   "camera.disconnected": { streamId: string; camera: string; identity: string };
   "camera.hls_ready": { streamId: string; camera: string; hlsPlaybackUrl: string };
+  /**
+   * A video stream wasn't recorded: the organisation records as many HLS
+   * streams as its plan allows, or HLS is at capacity. Send the room's `hls`
+   * again to retry.
+   */
+  "camera.hls_refused": {
+    streamId: string;
+    camera: string;
+    reason: "too_many_hls_streams" | "hls_capacity";
+  };
   /** From API v1's controller assignment. */
   "controller.assigned": { streamId: string; identity: string; assignedBy: "api" | "dashboard" };
   "controller.revoked": {

@@ -211,8 +211,8 @@ have no limit. Stream keys always have it.
 | `dh.keys.get(keyId)` | `keys:read` | `StreamKey` |
 | `dh.keys.revoke(keyId)` | `keys:write` | `{ key, disconnected }` |
 
-`hls` decides which video streams are recorded to HLS: `"off"`, `"main"` (the
-default) or `"all"`. `expiresIn` takes seconds or `"30m"`, `"1h"`, `"7d"`.
+`hls` decides which video streams are recorded to HLS: `"off"` (the default),
+`"main"` or `"all"`. `expiresIn` takes seconds or `"30m"`, `"1h"`, `"7d"`.
 
 With an API key, `connect` needs an `identity`, and the connection receives
 video and audio and sends data unless you pass `can`: add `"video.publish"` or
@@ -283,6 +283,13 @@ only the sender can be unknown that early. Messages your server sends with
 Every failure is a `DroidHubError` with `status` (HTTP status, or 0 when there
 was no answer), `code` (`not_found`, `insufficient_scope`, `wrong_room`,
 `rate_limited`, …) and, when the API asks you to wait, `retryAfter` seconds.
+
+An organisation's limits (5 rooms live, 30 connections and 1 HLS recording at
+once on the free plan) refuse with status 409: `connect()` with
+`too_many_rooms` or `too_many_connections`, turning HLS on for a live room
+with `too_many_hls_streams`. `hls_capacity` (503, with `retryAfter`) means HLS
+is full for everyone. A recording that doesn't fit when a video stream starts
+is skipped and reported by the `camera.hls_refused` webhook.
 
 ### Webhooks
 
