@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Publish</title>
+  <script type="importmap">
+    { "imports": { "@droidhub/sdk": "/sdk/browser.js", "livekit-client": "/livekit/livekit-client.esm.mjs" } }
+  </script>
+  <style>body { font: 16px system-ui, sans-serif; margin: 2rem; }</style>
+</head>
+<body>
+  <h1>Publish</h1>
+  <p id="status">Connecting</p>
+  <p><a href="/watch.html" target="_blank">Open the viewer</a></p>
+
+  <script type="module">
+    import { join } from "/join.js";
+
+    const status = document.querySelector("#status");
+    try {
+      const conn = await join("publish");
+      // Asks for the camera and publishes it with the room's video settings.
+      await conn.video.publish("camera");
+      status.textContent = `Publishing as ${conn.identity}`;
+    } catch (err) {
+      status.textContent = `${err.code ?? "Error"}: ${err.message}`;
+    }
+  </script>
+</body>
+</html>

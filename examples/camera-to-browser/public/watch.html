@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watch</title>
+  <script type="importmap">
+    { "imports": { "@droidhub/sdk": "/sdk/browser.js", "livekit-client": "/livekit/livekit-client.esm.mjs" } }
+  </script>
+  <style>
+    body { font: 16px system-ui, sans-serif; margin: 2rem; }
+    video { width: 100%; max-width: 960px; background: #000; }
+  </style>
+</head>
+<body>
+  <h1>Watch</h1>
+  <p id="status">Connecting</p>
+  <video autoplay playsinline muted></video>
+
+  <script type="module">
+    import { join } from "/join.js";
+
+    const status = document.querySelector("#status");
+    const video = document.querySelector("video");
+    let shown = null;
+    const show = (stream) => {
+      shown = stream;
+      stream.attach(video);
+      status.textContent = `Watching ${stream.from}`;
+    };
+    try {
+      const conn = await join("watch");
+      status.textContent = "Waiting for a camera";
+      // Video already in the room, then video that starts later.
+      conn.video.streams().forEach(show);
+      conn.video.on("stream", show);
+      conn.video.on("ended", (stream) => {
+        if (stream === shown) status.textContent = "Waiting for a camera";
+      });
+    } catch (err) {
+      status.textContent = `${err.code ?? "Error"}: ${err.message}`;
+    }
+  </script>
+</body>
+</html>
