@@ -43,7 +43,7 @@ createServer(async (req, res) => {
     console.error(err);
     reply(res, 500, err.message);
   }
-}).listen(port, () => {
+}).listen(port, "127.0.0.1", () => {
   console.log(`Room ${room.id}`);
   console.log(`Publish: http://localhost:${port}/publish.html`);
   console.log(`Watch:   http://localhost:${port}/watch.html`);

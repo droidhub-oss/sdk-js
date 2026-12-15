@@ -36,4 +36,4 @@ app.post("/webhooks/droidhub", express.raw({ type: "application/json" }), async 
   res.sendStatus(200);
 });
 
-app.listen(port, () => console.log(`Listening on http://localhost:${port}/webhooks/droidhub`));
+app.listen(port, "127.0.0.1", () => console.log(`Listening on http://localhost:${port}/webhooks/droidhub`));

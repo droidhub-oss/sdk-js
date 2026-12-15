@@ -26,8 +26,17 @@ const center = () => ({ x: (WIDTH - SIZE) / 2, y: (HEIGHT - SIZE) / 2 });
 let square = center();
 let color = 0;
 
+/** A message's JSON, or null when it isn't JSON: a bad message mustn't stop the device. */
+function body(message) {
+  try {
+    return message.json() ?? null;
+  } catch {
+    return null;
+  }
+}
+
 conn.data.on("key", (message) => {
-  const { key } = message.json();
+  const { key } = body(message) ?? {};
   if (!Object.hasOwn(moves, key)) return;
   const [dx, dy] = moves[key];
   square = {

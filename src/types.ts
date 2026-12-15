@@ -263,9 +263,10 @@ export interface WebhookEventMap {
   "participant.left": ParticipantEventData;
   /**
    * An endpoint was paused after every delivery to it failed for 24 hours
-   * (20 events or more). Sent to the organisation's other endpoints.
+   * (20 events or more). Opt-in: sent to the organisation's other endpoints
+   * whose `events` list it.
    */
-  "webhook.paused": { endpointId: string; url: string; failingSince: Timestamp | null; failedEvents: number };
+  "webhook.paused": { endpointId: string; failingSince: Timestamp | null; failedEvents: number };
   /** Sent by `dh.org.webhooks.test()`. */
   "webhook.test": { endpointId: string };
 }

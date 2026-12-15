@@ -217,7 +217,7 @@ export class DroidHub {
     };
     /** API requests per key per UTC day, for metering. Dates are YYYY-MM-DD; default the last 30 days. Needs org:read. */
     usage(options?: { from?: string; to?: string }): Promise<ApiUsage>;
-    /** Who changed what in the organisation, newest first. Needs audit:read (org:write holds it). */
+    /** Who changed what in the organisation, newest first. Needs audit:read, or a key with every other scope. */
     readonly audit: {
       list(options?: AuditListOptions): Promise<AuditPage>;
       /** Every entry that matches, page after page: `for await (const entry of dh.org.audit.iterate())`. */
@@ -451,7 +451,6 @@ function inBrowser(): boolean {
     typeof g.WorkerGlobalScope === "function";
 }
 
-/** A query string from the defined values, or "". */
 /** Filters for the audit log. */
 export interface AuditListOptions extends PageOptions {
   category?: AuditCategory;
@@ -461,6 +460,7 @@ export interface AuditListOptions extends PageOptions {
   q?: string;
 }
 
+/** A query string from the defined values, or "". */
 function query(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams();
   for (const [name, value] of Object.entries(params)) {

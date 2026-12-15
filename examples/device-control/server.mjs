@@ -13,7 +13,8 @@ const dh = new DroidHub({ key: process.env.DROIDHUB_API_KEY, baseUrl });
 const room = await dh.room.create({ name: "device-control" });
 
 // The device publishes video. Everyone in a room receives its data, so it needs nothing else.
-const device = await dh.room(room.id).keys.create({ identity: "device", can: ["video.publish"], label: "device" });
+// Expires in a day, so a server that dies without Ctrl+C leaves no key behind for long.
+const device = await dh.room(room.id).keys.create({ identity: "device", can: ["video.publish"], label: "device", expiresIn: "1d" });
 
 // The pages load the SDK and livekit-client straight from node_modules.
 const folders = [
@@ -42,7 +43,7 @@ createServer(async (req, res) => {
     console.error(err);
     reply(res, 500, err.message);
   }
-}).listen(port, () => {
+}).listen(port, "127.0.0.1", () => {
   console.log(`Room ${room.id}`);
   console.log(`Control page: http://localhost:${port}`);
   console.log("Start the device in another terminal:");

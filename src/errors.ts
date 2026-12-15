@@ -32,6 +32,7 @@ export type DroidHubErrorCode =
   | "already_invited" // 409
   | "no_owner" // 409
   | "too_many_invitations" // 409: the organisation's pending-invitation limit
+  | "already_rolled" // 409: that key was rolled already; roll its replacement
   | "internal_error" // 500: the API failed; quote requestId when you report it
   // The SDK (status 0 unless noted)
   | "invalid_key" // the key isn't a DroidHub key
