@@ -1,0 +1,16 @@
+{
+  "name": "droidhub-example-webhooks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "send-test": "node send-test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@droidhub/sdk": "file:../..",
+    "express": "^5.1.0"
+  }
+}
