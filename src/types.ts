@@ -357,7 +357,7 @@ export interface MediaSettings {
   room: {
     /** Connections one room takes at once (1 to 10000), or "unlimited". The plan's limits still apply. Default: "unlimited". */
     maxConnections: number | "unlimited";
-    /** How long an empty room stays open before its session ends, 10 to 3600. Default: 300. */
+    /** How long an empty room stays open before its session ends, 10 to 900. Default: 300. */
     emptyTimeoutSeconds: number;
   };
 }
