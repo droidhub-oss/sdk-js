@@ -73,13 +73,14 @@ async function attemptRequest<T>(http: HttpOptions, method: Method, path: string
   }
   if (res.ok) return json as T;
 
-  const error = (json as { error?: { code?: string; message?: string } } | null)?.error;
+  const error = (json as { error?: { code?: string; message?: string; requestId?: string } } | null)?.error;
   const retryAfter = Number(res.headers.get("retry-after")) || undefined;
   throw new DroidHubError(
     error?.code ?? "http_error",
     error?.message ?? `${method} ${path} answered ${res.status}`,
     res.status,
-    retryAfter
+    retryAfter,
+    error?.requestId ?? res.headers.get("x-request-id") ?? undefined
   );
 }
 

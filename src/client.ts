@@ -3,6 +3,10 @@ import { DroidHubError } from "./errors.js";
 import { request, seg, toBase64, toSeconds, type HttpOptions } from "./http.js";
 import type {
   ApiKey,
+  ApiUsage,
+  AuditCategory,
+  AuditEntry,
+  AuditPage,
   Capability,
   ConnectionGrant,
   ConnectOptions,
@@ -25,6 +29,7 @@ import type {
   RoomSettings,
   RoomSettingsPatch,
   StreamKey,
+  Timestamp,
   WebhookDelivery,
   WebhookDeliveryDetail,
   WebhookDeliveryPage,
@@ -113,7 +118,7 @@ export interface RoomHandle {
      * connecting. Receivers get it with `from: null`. Needs rooms:connect.
      * `sent` is false when the room isn't open (nobody connected lately).
      */
-    send(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<{ sent: boolean }>;
+    send(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<{ sent: boolean; bytes?: number }>;
   };
 
   /** The grant to join, without joining: for handing to another process or transport. */
@@ -198,7 +203,25 @@ export class DroidHub {
       }): Promise<{ key: ApiKey; apiKey: string }>;
       /** Make a key a server key (no rate limit) or not, from its next request. */
       update(keyId: string, input: { server: boolean }): Promise<ApiKey>;
+      /**
+       * Replace a key: a new one with the same name, access, server setting
+       * and lifetime. The old one keeps working for `expireOldIn`: 0, "1h",
+       * "24h" (the default) or "7d". A key can roll itself. `apiKey` is
+       * returned once.
+       */
+      roll(
+        keyId: string,
+        input?: { expireOldIn?: 0 | 3600 | 86400 | 604800 | "1h" | "24h" | "1d" | "7d" }
+      ): Promise<{ key: ApiKey; apiKey: string; previous: { id: string; expiresAt: Timestamp | null } }>;
       delete(keyId: string): Promise<void>;
+    };
+    /** API requests per key per UTC day, for metering. Dates are YYYY-MM-DD; default the last 30 days. Needs org:read. */
+    usage(options?: { from?: string; to?: string }): Promise<ApiUsage>;
+    /** Who changed what in the organisation, newest first. Needs audit:read (org:write holds it). */
+    readonly audit: {
+      list(options?: AuditListOptions): Promise<AuditPage>;
+      /** Every entry that matches, page after page: `for await (const entry of dh.org.audit.iterate())`. */
+      iterate(options?: AuditListOptions & { pageSize?: number }): AsyncIterable<AuditEntry>;
     };
     /** Managing members (not listing them) needs an API key with every scope. */
     readonly members: {
@@ -294,6 +317,8 @@ export class DroidHub {
       await request(http, method, path);
     };
     const hook = (endpointId: string) => `/org/webhooks/${seg(endpointId)}`;
+    const listAudit = (options: AuditListOptions = {}) =>
+      request<AuditPage>(http, "GET", `/org/audit${query({ ...options })}`);
     this.org = {
       get: async () => (await request<{ org: Org }>(http, "GET", "/org")).org,
       update: async (input) => (await request<{ org: Org }>(http, "PATCH", "/org", input)).org,
@@ -311,7 +336,17 @@ export class DroidHub {
           }),
         update: async (keyId, input) =>
           (await request<{ key: ApiKey }>(http, "PATCH", `/org/keys/${seg(keyId)}`, input)).key,
+        roll: (keyId, input = {}) =>
+          request(http, "POST", `/org/keys/${seg(keyId)}/roll`, {
+            ...(input.expireOldIn === undefined ? {} : { expireOldIn: toSeconds(input.expireOldIn, "expireOldIn") }),
+          }),
         delete: (keyId) => none("DELETE", `/org/keys/${seg(keyId)}`),
+      },
+      usage: (options = {}) => request<ApiUsage>(http, "GET", `/org/usage${query({ ...options })}`),
+      audit: {
+        list: listAudit,
+        iterate: ({ pageSize, ...options } = {}) =>
+          paginate((before) => listAudit({ ...options, before, limit: pageSize }).then((p) => [p.entries, p.next]), options.before),
       },
       members: {
         list: async () => (await request<{ members: Member[] }>(http, "GET", "/org/members")).members,
@@ -385,6 +420,9 @@ export class DroidHub {
         "Pass the raw request body as a string or bytes, before any JSON parsing (in Express, express.raw())."
       );
     }
+    if (typeof secret !== "string" || !secret) {
+      throw new DroidHubError("invalid_request", "Pass the endpoint's signing secret (whsec_…).");
+    }
     const header = typeof signature === "string" ? signature : signature?.[0];
     if (!header) throw new DroidHubError("invalid_signature", "Missing X-DroidHub-Signature.", 401);
     const encoder = new TextEncoder();
@@ -414,6 +452,15 @@ function inBrowser(): boolean {
 }
 
 /** A query string from the defined values, or "". */
+/** Filters for the audit log. */
+export interface AuditListOptions extends PageOptions {
+  category?: AuditCategory;
+  /** `user:<id>`, `api_key:<id>` or `platform`. */
+  actor?: string;
+  /** Words in a name, or a target's id. */
+  q?: string;
+}
+
 function query(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams();
   for (const [name, value] of Object.entries(params)) {
@@ -498,8 +545,8 @@ function roomHandle(http: HttpOptions, id: string): RoomHandle {
           to: options?.to,
           reliable: options?.reliable,
         };
-        const { sent } = await request<{ sent: boolean }>(http, "POST", `${path}/data`, body);
-        return { sent };
+        const { sent, bytes } = await request<{ sent: boolean; bytes?: number }>(http, "POST", `${path}/data`, body);
+        return bytes === undefined ? { sent } : { sent, bytes };
       },
     },
     grant,

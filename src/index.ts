@@ -7,7 +7,7 @@
  * rooms; package.json picks the right one.
  */
 export { DroidHub } from "./client.js";
-export type { DroidHubOptions, Events, RoomHandle, Rooms, WebhookEndpointInput } from "./client.js";
+export type { AuditListOptions, DroidHubOptions, Events, RoomHandle, Rooms, WebhookEndpointInput } from "./client.js";
 export { DroidHubError } from "./errors.js";
 export type { DroidHubErrorCode } from "./errors.js";
 export type {

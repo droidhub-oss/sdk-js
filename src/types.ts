@@ -50,7 +50,24 @@ export interface RoomParticipant {
   video: string | null;
   /** The stream key it connected with; null for an API key or the dashboard. */
   keyId: string | null;
+  /** What it publishes now. Servers before 0.6 send none. */
+  tracks?: ParticipantTrack[];
   joinedAt: Timestamp;
+}
+
+/** A track a connection publishes, as the media server sees it. */
+export interface ParticipantTrack {
+  sid: string;
+  kind: "video" | "audio";
+  source: "camera" | "screen" | "microphone" | "screen_audio" | "unknown";
+  muted: boolean;
+  /** Lower-case codec name ("h264", "vp8", "opus"); null until negotiated. */
+  codec: string | null;
+  /** The largest size sent; null for audio. */
+  width: number | null;
+  height: number | null;
+  /** Simulcast layers, largest first; empty for audio and one-layer video. */
+  layers: { quality: "high" | "medium" | "low"; width: number; height: number; bitrateKbps: number | null }[];
 }
 
 /** A video stream published into a room, as the API reports it. */
@@ -164,6 +181,12 @@ export interface WebhookEndpoint {
   events: PlatformEventType[] | null;
   /** How its latest delivery went, null before the first. `webhooks.list()` reports it. */
   lastDelivery?: { ok: boolean; responseStatus: number | null; createdAt: Timestamp } | null;
+  /** "failing" when DroidHub paused it after 24 hours of failed deliveries; null otherwise. */
+  pausedReason?: "failing" | null;
+  /** Since when every delivery has failed; null while deliveries get through. */
+  failingSince?: Timestamp | null;
+  /** Events in a row whose every attempt failed. */
+  failedEvents?: number;
   createdAt: Timestamp;
 }
 
@@ -238,6 +261,11 @@ export interface WebhookEventMap {
   "participant.joined": ParticipantEventData;
   /** Someone disconnected from the room. Opt-in, like `participant.joined`. */
   "participant.left": ParticipantEventData;
+  /**
+   * An endpoint was paused after every delivery to it failed for 24 hours
+   * (20 events or more). Sent to the organisation's other endpoints.
+   */
+  "webhook.paused": { endpointId: string; url: string; failingSince: Timestamp | null; failedEvents: number };
   /** Sent by `dh.org.webhooks.test()`. */
   "webhook.test": { endpointId: string };
 }
@@ -459,6 +487,45 @@ export interface PageOptions {
 /** One page of events, newest first. Pass `next` as `before` for the next page; null on the last one. */
 export interface EventPage<T extends PlatformEventType = PlatformEventType> {
   events: PlatformEventOf<T>[];
+  next: string | null;
+}
+
+/** API requests per key per UTC day, as `dh.org.usage()` returns them. */
+export interface ApiUsage {
+  /** The first and last day counted, as YYYY-MM-DD. */
+  from: string;
+  to: string;
+  /** One entry per key and day that had requests, oldest first. */
+  usage: {
+    date: string;
+    keyKind: "api" | "stream";
+    /** The API key or stream key id; `room:<id>` for a room's original (v1) key. */
+    keyId: string;
+    requests: number;
+    /** Requests answered with a 4xx or 5xx. */
+    errors: number;
+  }[];
+  total: { requests: number; errors: number };
+}
+
+/** What an audit entry can be filtered by. */
+export type AuditCategory = "keys" | "webhooks" | "rooms" | "members" | "settings";
+
+/** One administrative change: who changed what, and how. Kept a year. */
+export interface AuditEntry {
+  id: string;
+  /** `<resource>.<verb>`: `api_key.created`, `member.role_changed`, `room.settings_updated`... */
+  action: string;
+  actor: { type: "user" | "api_key" | "stream_key" | "platform"; id: string | null; name: string | null };
+  target: { type: string; id: string | null; name: string | null } | null;
+  /** What changed: `changes` holds `{ field, from, to }` for updates. Never secrets. */
+  data: Record<string, unknown>;
+  createdAt: Timestamp;
+}
+
+/** One page of audit entries, newest first. Pass `next` as `before` for the next page; null on the last one. */
+export interface AuditPage {
+  entries: AuditEntry[];
   next: string | null;
 }
 

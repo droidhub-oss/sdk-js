@@ -363,6 +363,9 @@ is false when the room isn't open.
 | `dh.org.get()` / `.update({ name?, slug? })` | `org:read` / `org:write` |
 | `dh.org.settings.get()` / `.update(patch)` | `org:read` / `org:write` |
 | `dh.org.keys.list()` / `.get(id)` / `.create({ name, permissions, expiresIn?, server? })` / `.update(id, { server })` / `.delete(id)` | `org:read` / `org:write` |
+| `dh.org.keys.roll(id, { expireOldIn? })`: a new key like it; the old one works for `0`, `"1h"`, `"24h"` (default) or `"7d"` | `org:write` |
+| `dh.org.usage({ from?, to? })`: API requests per key per day | `org:read` |
+| `dh.org.audit.list({ category?, actor?, q?, before?, limit? })` / `.iterate()` | `audit:read` |
 | `dh.org.members.list()` | `org:read` |
 | `dh.org.members.update(userId, { role })` / `.remove(userId)` | every scope |
 | `dh.org.invitations.list()` | `org:read` |
@@ -410,8 +413,9 @@ only the sender can be unknown that early. Messages your server sends with
 ### Errors
 
 Every failure is a `DroidHubError` with `status` (HTTP status, or 0 when there
-was no answer), `code` and, when the API asks you to wait, `retryAfter`
-seconds. `DroidHubErrorCode` lists the codes:
+was no answer), `code`, `requestId` (the API's `req_…` id: find the request
+in the console's Logs, and quote it when you report a problem) and, when the
+API asks you to wait, `retryAfter` seconds. `DroidHubErrorCode` lists the codes:
 
 | Code | Status | |
 |---|---|---|

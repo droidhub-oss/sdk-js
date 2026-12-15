@@ -31,6 +31,8 @@ export type DroidHubErrorCode =
   | "already_member" // 409
   | "already_invited" // 409
   | "no_owner" // 409
+  | "too_many_invitations" // 409: the organisation's pending-invitation limit
+  | "internal_error" // 500: the API failed; quote requestId when you report it
   // The SDK (status 0 unless noted)
   | "invalid_key" // the key isn't a DroidHub key
   | "api_key_in_browser" // an API key in a browser, without dangerouslyAllowBrowser
@@ -55,12 +57,18 @@ export class DroidHubError extends Error {
   readonly code: DroidHubErrorCode;
   /** Seconds to wait before trying again, when the API said so. */
   readonly retryAfter?: number;
+  /**
+   * The API's id for the request (`req_…`, its X-Request-Id header). Find it
+   * in the console's Logs, and quote it when you report a problem.
+   */
+  readonly requestId?: string;
 
-  constructor(code: DroidHubErrorCode, message: string, status = 0, retryAfter?: number) {
+  constructor(code: DroidHubErrorCode, message: string, status = 0, retryAfter?: number, requestId?: string) {
     super(message);
     this.name = "DroidHubError";
     this.code = code;
     this.status = status;
     this.retryAfter = retryAfter;
+    this.requestId = requestId;
   }
 }
