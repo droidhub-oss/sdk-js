@@ -1,7 +1,8 @@
 // What a server can do to a room it doesn't sit in, and what connections
 // hear about it: who's connected, changing what they may do, sending data
 // from the server, the e-stop, RPC between connections, sessions, and the
-// org (keys, invitations, members, webhooks). Needs an API key with every scope.
+// org (keys, invitations, members, webhooks), media settings, the event log
+// and webhook deliveries. Needs an API key with every scope.
 import { DroidHub, DroidHubError } from "../dist/node.js";
 import { apiKey, baseUrl, check, rejects, sleep, summary, waitFor } from "./lib.mjs";
 
@@ -311,6 +312,93 @@ try {
   check("org.webhooks.update pauses an endpoint", paused.enabled === false && (await dh.org.webhooks.list()).find((h) => h.id === hook.id)?.enabled === false);
   const tested = await dh.org.webhooks.test(hook.id);
   check("org.webhooks.test reports how it answered", typeof tested.ok === "boolean" && (typeof tested.status === "number" || typeof tested.error === "string"), JSON.stringify(tested));
+
+  /* -------------------------------------------------- media settings */
+  const orgBefore = await dh.org.settings.get();
+  const putOrgBack = () =>
+    dh.org.settings.update({
+      video: { codec: orgBefore.overrides.video?.codec ?? null },
+      newRooms: { hls: orgBefore.overrides.newRooms?.hls ?? null },
+    });
+  cleanup.push(putOrgBack);
+  check("org.settings.get returns the effective settings and the overrides", typeof orgBefore.settings.video.resolution === "string" && typeof orgBefore.overrides === "object");
+  const orgAfter = await dh.org.settings.update({ video: { codec: "h264" }, newRooms: { hls: "off" } });
+  check("org.settings.update sets fields", orgAfter.settings.video.codec === "h264" && orgAfter.overrides.video?.codec === "h264" && orgAfter.settings.newRooms.hls === "off");
+
+  const studio = await dh.room.create({ name: "SDK settings test", settings: { video: { resolution: "1080p", framerate: 15 }, audio: { quality: "music" } } });
+  cleanup.push(() => dh.room(studio.id).delete());
+  check("room.create with settings", (await dh.room(studio.id).settings.get()).overrides.video?.resolution === "1080p");
+  check("a new room takes the organisation's newRooms.hls", studio.hls === "off");
+  const studioSettings = await dh.room(studio.id).settings.get();
+  check("a room inherits what it doesn't set", studioSettings.settings.video.codec === "h264" && studioSettings.overrides.video?.codec === undefined);
+  const studioGrant = await dh.room(studio.id).grant({ identity: "settings-probe", can: ["video.publish"] });
+  const gm = studioGrant.media;
+  check(
+    "the grant carries the room's media as numbers",
+    gm?.video.width === 1920 && gm.video.height === 1080 && gm.video.framerate === 15 && gm.video.codec === "h264" && typeof gm.video.maxBitrateKbps === "number" && gm.audio.maxBitrateKbps === 48,
+    JSON.stringify(gm)
+  );
+  const inherited = await dh.room(studio.id).settings.update({ video: { framerate: null } });
+  check("null inherits again", inherited.settings.video.framerate === orgAfter.settings.video.framerate && inherited.overrides.video?.framerate === undefined);
+  const outside = await rejects(dh.room(studio.id).settings.update({ video: { framerate: 25 } }));
+  check("a value outside the choices is refused", outside?.code === "invalid_request" && outside.status === 400);
+  const viaStreamKey = await rejects(new DroidHub({ key: bobKey.streamKey, baseUrl }).org.settings.get());
+  check("a stream key can't read the organisation's settings", viaStreamKey?.code === "insufficient_scope");
+
+  const probe = await join(apiKey, studio.id, { identity: "probe", can: ["video.publish", "audio.publish"] });
+  check("conn.media is the room's", probe.media?.video.resolution === "1080p" && probe.media.audio.quality === "music");
+  const probeVideo = await probe.video.publish({ width: 320, height: 180 }, { framerate: 30, codec: "vp8" });
+  check("publishing with the room's settings and per-call options works", probeVideo.name === "main");
+  await probeVideo.stop();
+
+  await dh.room(studio.id).settings.update({ room: { maxConnections: 1 } });
+  const full = await rejects(dh.room(studio.id).grant({ identity: "second" }));
+  check("a room at its maxConnections refuses another connection", full?.code === "room_full" && full.status === 409, full?.code);
+  check("the identity already in it can still reconnect", (await dh.room(studio.id).grant({ identity: "probe" })).identity === "probe");
+  await probe.disconnect();
+  await putOrgBack();
+
+  /* ------------------------------------------------------------ events */
+  const joinedEvent = await waitFor("participant.joined in the event log", async () => {
+    const { events } = await dh.events.list({ roomId: room.id, type: "participant.joined" });
+    return events.find((e) => e.data.identity === "alice");
+  }, 20000);
+  check("events.list shows participant.joined, typed", joinedEvent.roomId === room.id && joinedEvent.data.kind === "peer" && joinedEvent.id.startsWith("evt_"));
+  const onePerPage = await dh.events.list({ roomId: room.id, limit: 1 });
+  check("events.list pages", onePerPage.events.length === 1 && typeof onePerPage.next === "string");
+  const walked = [];
+  for await (const event of dh.events.iterate({ roomId: room.id, pageSize: 2 })) {
+    walked.push(event);
+    if (walked.length >= 5) break;
+  }
+  const ordered = walked.every((e, i) => i === 0 || e.createdAt <= walked[i - 1].createdAt);
+  check("events.iterate walks the pages, newest first", walked.length === 5 && new Set(walked.map((e) => e.id)).size === 5 && ordered);
+  const live = await dh.events.list({ roomId: room.id, type: "stream.live" });
+  check("events.list filters by type", live.events.length > 0 && live.events.every((e) => e.type === "stream.live"));
+
+  /* ------------------------------------------- webhook events and deliveries */
+  const listening = await dh.org.webhooks.create({ url: "https://example.com/droidhub-sdk-events", events: ["participant.joined", "stream.live"] });
+  cleanup.push(() => dh.org.webhooks.delete(listening.id));
+  check("webhooks.create with events", listening.events?.join() === "participant.joined,stream.live" && listening.secret.startsWith("whsec_"));
+  const unknownType = await rejects(dh.org.webhooks.create({ url: "https://example.com/x", events: ["nope"] }));
+  check("an unknown event type is refused", unknownType?.code === "invalid_request");
+  check("webhooks.update resets events to the default", (await dh.org.webhooks.update(listening.id, { events: null })).events === null);
+  await dh.org.webhooks.update(listening.id, { events: ["participant.joined"] });
+  const caller = await join(apiKey, room.id, { identity: "event-probe" });
+  await caller.disconnect();
+  const delivered = await waitFor("a delivery of participant.joined", async () => {
+    const { deliveries } = await dh.org.webhooks.deliveries(listening.id);
+    return deliveries.find((d) => d.eventType === "participant.joined");
+  }, 20000);
+  check("webhooks.deliveries lists the attempt", typeof delivered.ok === "boolean" && delivered.attempt >= 1 && typeof delivered.durationMs === "number");
+  const detail = await dh.org.webhooks.delivery(listening.id, delivered.id);
+  check("webhooks.delivery has the body it sent", JSON.parse(detail.body).id === delivered.eventId && detail.endpointId === listening.id);
+  const resent = await dh.org.webhooks.redeliver(listening.id, delivered.id);
+  check("webhooks.redeliver makes a new attempt", resent.id !== delivered.id && resent.eventId === delivered.eventId && resent.attempt > delivered.attempt);
+  const listedHook = (await dh.org.webhooks.list()).find((h) => h.id === listening.id);
+  check("webhooks.list shows the latest delivery", typeof listedHook?.lastDelivery?.ok === "boolean" && !!listedHook.lastDelivery.createdAt);
+  const newestDelivery = await dh.org.webhooks.deliveries(listening.id, { limit: 1 });
+  check("webhooks.deliveries pages", newestDelivery.deliveries.length === 1);
 
   /* -------------------------------------------------------- retries */
   let calls = 0;

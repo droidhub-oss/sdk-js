@@ -3,6 +3,7 @@ import {
   registerTransport,
   type AudioFormat,
   type AudioFrame,
+  type AudioPublishOptions,
   type ConnectionState,
   type FrameSource,
   type LocalAudio,
@@ -13,9 +14,11 @@ import {
   type RemoteVideo,
   type RoomConnection,
   type VideoFrame,
+  type VideoPublishOptions,
 } from "../connection.js";
 import { DroidHubError } from "../errors.js";
-import type { Capability, ConnectionGrant, EstopState } from "../types.js";
+import { audioPlan, videoPlan, type AudioPlan, type VideoPlan } from "../media.js";
+import type { Capability, ConnectionGrant, EstopState, GrantMedia } from "../types.js";
 import { ConnectionCore, dataMessage, participantFrom, requireCapability } from "./shared.js";
 
 /**
@@ -25,19 +28,32 @@ import { ConnectionCore, dataMessage, participantFrom, requireCapability } from 
 
 type LK = typeof LiveKit;
 
+/**
+ * Named in a variable, and marked for bundlers to leave alone: an app that
+ * only manages rooms builds without @livekit/rtc-node installed, and the
+ * native module is never bundled.
+ */
+const RTC_NODE = "@livekit/rtc-node";
+
 async function loadLiveKit(): Promise<LK> {
   try {
-    return await import("@livekit/rtc-node");
-  } catch {
+    return (await import(/* webpackIgnore: true */ /* @vite-ignore */ RTC_NODE)) as LK;
+  } catch (err) {
+    const notInstalled =
+      (err as { code?: string })?.code === "ERR_MODULE_NOT_FOUND" || /Cannot find (module|package)/.test(String(err));
     throw new DroidHubError(
       "missing_dependency",
-      "Connecting to a room from Node needs @livekit/rtc-node: npm install @livekit/rtc-node"
+      notInstalled
+        ? "Connecting to a room from Node needs @livekit/rtc-node: npm install @livekit/rtc-node"
+        : `@livekit/rtc-node didn't load on this platform: ${String(err)}`
     );
   }
 }
 
-registerTransport("livekit", async (grant) => {
-  const lk = await loadLiveKit();
+registerTransport("livekit", async (grant) => connectNode(await loadLiveKit(), grant));
+
+/** Join a room with this @livekit/rtc-node module (the tests hand in a stand-in). */
+export async function connectNode(lk: LK, grant: ConnectionGrant): Promise<RoomConnection> {
   const room = new lk.Room();
   // Listen before joining: tracks already in the room are subscribed as the
   // join completes, and their events would be missed otherwise.
@@ -51,7 +67,7 @@ registerTransport("livekit", async (grant) => {
   }
   connection.joined();
   return connection;
-});
+}
 
 class NodeConnection implements RoomConnection {
   readonly video: RoomConnection["video"];
@@ -115,12 +131,12 @@ class NodeConnection implements RoomConnection {
     core.events.on("capabilities", () => this.subscriptions());
 
     this.video = {
-      publish: (input) => this.publishVideo(input, grant.video ?? "main"),
+      publish: (input, options) => this.publishVideo(input, grant.video ?? "main", options),
       streams: () => [...this.remote.values()],
       on: (event, handler) => core.videos.on(event, handler),
     };
     this.audio = {
-      publish: (input) => this.publishAudio(input),
+      publish: (input, options) => this.publishAudio(input, options),
       streams: () => [...this.sounds.values()],
       blocked: false,
       unblock: async () => {},
@@ -148,6 +164,9 @@ class NodeConnection implements RoomConnection {
   }
   get estop(): EstopState | null {
     return this.core.estop;
+  }
+  get media(): GrantMedia | null {
+    return this.core.media;
   }
 
   participants(): Participant[] {
@@ -233,7 +252,10 @@ class NodeConnection implements RoomConnection {
     this.core.audios.emit("stream", sound);
   }
 
-  private async publishAudio(input: AudioFormat | MediaTrackLike | "microphone"): Promise<LocalAudio> {
+  private async publishAudio(
+    input: AudioFormat | MediaTrackLike | "microphone",
+    options?: AudioPublishOptions
+  ): Promise<LocalAudio> {
     requireCapability(this.can, "audio.publish");
     if (typeof input === "string" || !("sampleRate" in input) || !("channels" in input)) {
       throw new DroidHubError(
@@ -241,14 +263,12 @@ class NodeConnection implements RoomConnection {
         "In Node, publish raw sound: audio.publish({ sampleRate, channels }), then pushFrame() for each frame."
       );
     }
+    const plan = audioPlan(this.core.media?.audio, options);
     const { lk } = this;
     const { sampleRate, channels } = input;
     const source = new lk.AudioSource(sampleRate, channels);
     const track = lk.LocalAudioTrack.createAudioTrack("audio", source);
-    const publication = await this.local.publishTrack(
-      track,
-      new lk.TrackPublishOptions({ source: lk.TrackSource.SOURCE_MICROPHONE })
-    );
+    const publication = await this.local.publishTrack(track, audioPublishOptions(lk, plan));
     let muted = false;
     return {
       get muted() {
@@ -299,7 +319,11 @@ class NodeConnection implements RoomConnection {
     return local;
   }
 
-  private async publishVideo(input: FrameSource | MediaTrackLike | "camera" | "screen", name: string): Promise<LocalVideo> {
+  private async publishVideo(
+    input: FrameSource | MediaTrackLike | "camera" | "screen",
+    name: string,
+    options?: VideoPublishOptions
+  ): Promise<LocalVideo> {
     requireCapability(this.can, "video.publish");
     if (typeof input === "string" || !("width" in input) || !("height" in input)) {
       throw new DroidHubError(
@@ -307,13 +331,11 @@ class NodeConnection implements RoomConnection {
         "In Node, publish frames: video.publish({ width, height }), then pushFrame() for each frame."
       );
     }
+    const plan = videoPlan(this.core.media?.video, options);
     const { lk } = this;
     const source = new lk.VideoSource(input.width, input.height);
     const track = lk.LocalVideoTrack.createVideoTrack(name, source);
-    const publication = await this.local.publishTrack(
-      track,
-      new lk.TrackPublishOptions({ source: lk.TrackSource.SOURCE_CAMERA })
-    );
+    const publication = await this.local.publishTrack(track, videoPublishOptions(lk, plan));
     return {
       name,
       pushFrame: (frame: VideoFrame) =>
@@ -348,4 +370,58 @@ class NodeConnection implements RoomConnection {
       },
     };
   }
+}
+
+/* ------------------------------------------- the room's settings, applied */
+
+/**
+ * rtc-node's DegradationPreference (its enum isn't exported): what to keep
+ * when bandwidth drops.
+ */
+const DEGRADATION: Record<NonNullable<VideoPlan["priority"]>, number> = {
+  balanced: 0, // BALANCED
+  framerate: 1, // MAINTAIN_FRAMERATE
+  resolution: 2, // MAINTAIN_RESOLUTION
+};
+
+/** The frame rate the encoder caps at when only a bitrate is known. */
+const DEFAULT_MAX_FRAMERATE = 30;
+
+/**
+ * Publish options for video. rtc-node encodes at the size frames are pushed
+ * at, so the plan's width and height don't apply here; the encoder caps at
+ * its bitrate and framerate.
+ */
+export function videoPublishOptions(lk: LK, plan: VideoPlan): LiveKit.TrackPublishOptions {
+  const codecs = {
+    h264: lk.VideoCodec.H264,
+    vp8: lk.VideoCodec.VP8,
+    vp9: lk.VideoCodec.VP9,
+    av1: lk.VideoCodec.AV1,
+  } as const;
+  return new lk.TrackPublishOptions({
+    source: lk.TrackSource.SOURCE_CAMERA,
+    ...(plan.maxBitrateKbps !== undefined
+      ? {
+          videoEncoding: {
+            maxBitrate: BigInt(Math.round(plan.maxBitrateKbps * 1000)),
+            maxFramerate: plan.framerate ?? DEFAULT_MAX_FRAMERATE,
+          },
+        }
+      : {}),
+    ...(plan.codec ? { videoCodec: codecs[plan.codec] } : {}),
+    ...(plan.simulcast !== undefined ? { simulcast: plan.simulcast } : {}),
+    ...(plan.priority ? { degradationPreference: DEGRADATION[plan.priority] } : {}),
+  });
+}
+
+/** Publish options for audio. Capture processing (echo cancellation and the rest) is the browser's: Node sends what it's given. */
+export function audioPublishOptions(lk: LK, plan: AudioPlan): LiveKit.TrackPublishOptions {
+  return new lk.TrackPublishOptions({
+    source: lk.TrackSource.SOURCE_MICROPHONE,
+    ...(plan.maxBitrateKbps !== undefined
+      ? { audioEncoding: { maxBitrate: BigInt(Math.round(plan.maxBitrateKbps * 1000)) } }
+      : {}),
+    ...(plan.dtx !== undefined ? { dtx: plan.dtx } : {}),
+  });
 }

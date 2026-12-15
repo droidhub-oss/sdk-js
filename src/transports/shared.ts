@@ -9,7 +9,7 @@ import type {
   RpcHandler,
   SendOptions,
 } from "../connection.js";
-import type { Capability, ConnectionGrant, EstopState } from "../types.js";
+import type { Capability, ConnectionGrant, EstopState, GrantMedia } from "../types.js";
 
 /** A tiny typed event hub: handlers per key, unsubscribe by calling what `on` returns. */
 export class Hub<T> {
@@ -249,6 +249,8 @@ function permits(permission: MediaPermission, capability: Capability): boolean {
 export class ConnectionCore {
   readonly roomId: string;
   readonly identity: string;
+  /** How the room asks connections to publish; null from servers that don't say. */
+  readonly media: GrantMedia | null;
   can: readonly Capability[];
   estop: EstopState | null = null;
   state: ConnectionState = "connected";
@@ -266,6 +268,7 @@ export class ConnectionCore {
   ) {
     this.roomId = grant.room.id;
     this.identity = grant.identity;
+    this.media = grant.media ?? null;
     this.can = grant.can;
     this.rpcLayer = new Rpc(grant.identity, (to, envelope) =>
       this.send(RPC_TOPIC, JSON.stringify(envelope), { to: [to], reliable: true })

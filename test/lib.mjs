@@ -3,32 +3,15 @@
 // create and delete rooms, stream keys, an API key and a webhook.
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { sleep } from "./check.mjs";
+
+export { check, rejects, sleep, summary } from "./check.mjs";
 
 export const baseUrl = process.env.DROIDHUB_URL;
 export const apiKey = process.env.DROIDHUB_API_KEY;
 if (!baseUrl || !apiKey) {
   console.error("Set DROIDHUB_URL and DROIDHUB_API_KEY to run the tests.");
   process.exit(2);
-}
-
-export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Resolves to the error a promise rejects with, or null if it resolves. */
-export const rejects = (promise) => promise.then(() => null, (error) => error);
-
-let passed = 0;
-let failed = 0;
-
-export function check(name, ok, detail = "") {
-  if (ok) passed++;
-  else failed++;
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` (${detail})` : ""}`);
-}
-
-/** Prints the totals and returns how many checks failed. */
-export function summary() {
-  console.log(`\n${passed} passed, ${failed} failed`);
-  return failed;
 }
 
 export async function waitFor(what, fn, timeoutMs = 8000, everyMs = 100) {

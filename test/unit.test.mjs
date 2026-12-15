@@ -1,0 +1,417 @@
+// Unit tests that need no server: the REST calls against a stubbed fetch,
+// and both transports against stand-ins for LiveKit, to see what they
+// capture and publish with. Run with `npm test` (after a build).
+import { createHmac } from "node:crypto";
+import { DroidHub, DroidHubError } from "../dist/node.js";
+import { connectBrowser } from "../dist/transports/livekit-browser.js";
+import { connectNode } from "../dist/transports/livekit-node.js";
+import { check, rejects, summary } from "./check.mjs";
+
+const json = (body, status = 200, headers = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+
+/** A client whose fetch records each request and answers with `answer(request)`. */
+function stubbed(answer, options = {}) {
+  const requests = [];
+  const dh = new DroidHub({
+    key: "dh_api_test",
+    baseUrl: "https://dh.test",
+    ...options,
+    fetch: async (url, init) => {
+      const request = {
+        method: init.method,
+        url: new URL(url),
+        auth: init.headers.Authorization,
+        body: init.body === undefined ? undefined : JSON.parse(init.body),
+      };
+      requests.push(request);
+      return answer(request);
+    },
+  });
+  return { dh, requests };
+}
+
+const ok = (body) => () => json(body);
+
+/* ------------------------------------------------------------ settings */
+
+{
+  const view = { settings: { video: { codec: "h264" } }, overrides: { video: { codec: "h264" } } };
+  const { dh, requests } = stubbed(ok(view));
+  const got = await dh.org.settings.get();
+  check("org.settings.get reads /org/settings", requests[0].method === "GET" && requests[0].url.pathname === "/api/v2/org/settings" && got.overrides.video.codec === "h264");
+  await dh.org.settings.update({ video: { codec: "vp9", framerate: null }, newRooms: { hls: "main" } });
+  check(
+    "org.settings.update sends the patch, nulls included",
+    requests[1].method === "PATCH" && JSON.stringify(requests[1].body) === JSON.stringify({ video: { codec: "vp9", framerate: null }, newRooms: { hls: "main" } })
+  );
+  await dh.room("room/1").settings.get();
+  check("room(id).settings.get reads the room's", requests[2].url.pathname === "/api/v2/rooms/room%2F1/settings");
+  await dh.room("room_1").settings.update({ room: { maxConnections: 4 } });
+  check("room(id).settings.update patches the room's", requests[3].method === "PATCH" && requests[3].body.room.maxConnections === 4);
+}
+
+{
+  const { dh, requests } = stubbed(() => json({ room: { id: "room_1", name: "Lab" } }, 201));
+  const room = await dh.room.create({ name: "Lab", settings: { video: { resolution: "1080p" } } });
+  check("room.create sends settings", room.id === "room_1" && requests[0].body.settings.video.resolution === "1080p");
+  await dh.room.create({ name: "Plain" });
+  check("and leaves them out when not given", !("settings" in requests[1].body) && !("hls" in requests[1].body));
+}
+
+{
+  const { dh } = stubbed(() => json({ error: { code: "room_full", message: "This room is full." } }, 409));
+  const full = await rejects(dh.room("room_1").grant({ identity: "late" }));
+  check("a full room fails with room_full", full instanceof DroidHubError && full.code === "room_full" && full.status === 409);
+}
+
+/* -------------------------------------------------------------- events */
+
+{
+  const event = (n) => ({ id: `evt_${n}`, type: "stream.live", roomId: "room_1", data: { streamId: "room_1", name: "Lab" }, createdAt: "2026-12-01T00:00:00Z" });
+  const pages = { "": [[event(1), event(2)], "c1"], c1: [[event(3), event(4)], "c2"], c2: [[event(5)], null] };
+  const { dh, requests } = stubbed((r) => {
+    const [events, next] = pages[r.url.searchParams.get("before") ?? ""];
+    return json({ events, next });
+  });
+  const page = await dh.events.list({ roomId: "room_1", type: "stream.live", limit: 2 });
+  const q = requests[0].url.searchParams;
+  check("events.list sends its filters", requests[0].url.pathname === "/api/v2/events" && q.get("roomId") === "room_1" && q.get("type") === "stream.live" && q.get("limit") === "2" && !q.has("before"));
+  check("and returns the page", page.events.length === 2 && page.next === "c1");
+
+  requests.length = 0;
+  const ids = [];
+  for await (const e of dh.events.iterate({ roomId: "room_1", pageSize: 2 })) ids.push(e.id);
+  check("events.iterate walks every page", ids.join() === "evt_1,evt_2,evt_3,evt_4,evt_5", ids.join());
+  check(
+    "passing each page's next as before",
+    requests.map((r) => r.url.searchParams.get("before")).join() === ",c1,c2" && requests.every((r) => r.url.searchParams.get("limit") === "2" && r.url.searchParams.get("roomId") === "room_1")
+  );
+
+  requests.length = 0;
+  for await (const e of dh.events.iterate()) if (e.id === "evt_2") break;
+  check("stopping early fetches no more pages", requests.length === 1);
+  const { dh: plain, requests: bare } = stubbed(ok({ events: [], next: null }));
+  await plain.events.list();
+  check("no filters, no query string", bare[0].url.search === "");
+}
+
+{
+  let calls = 0;
+  const { dh } = stubbed(() => (calls++, json({ events: [], next: "same" })));
+  const seen = [];
+  for await (const e of dh.events.iterate({ before: "same" })) seen.push(e);
+  check("a cursor that doesn't move ends the iteration", calls === 1 && seen.length === 0);
+}
+
+/* ------------------------------------------------------------ webhooks */
+
+{
+  const endpoint = { id: "wh_1", url: "https://example.com/hook", enabled: true, events: null, createdAt: "2026-12-01T00:00:00Z" };
+  const delivery = { id: "dl_1", eventId: "evt_1", eventType: "stream.live", attempt: 1, ok: false, responseStatus: 500, error: null, durationMs: 120, createdAt: "2026-12-01T00:00:00Z" };
+  const { dh, requests } = stubbed((r) => {
+    if (r.url.pathname.endsWith("/redeliver")) return json({ delivery: { ...delivery, id: "dl_2", attempt: 2, ok: true, responseStatus: 200 } });
+    if (r.url.pathname.endsWith("/deliveries/dl_1")) return json({ delivery: { ...delivery, endpointId: "wh_1", body: "{}" } });
+    if (r.url.pathname.endsWith("/deliveries")) return json({ deliveries: [delivery], next: null });
+    return json({ endpoint: { ...endpoint, ...(r.body ?? {}), secret: "whsec_x" } });
+  });
+
+  const made = await dh.org.webhooks.create({ url: endpoint.url, events: ["participant.joined", "stream.live"] });
+  check("webhooks.create takes events", requests[0].body.events.join() === "participant.joined,stream.live" && made.secret === "whsec_x");
+  await dh.org.webhooks.create(endpoint.url);
+  check("and still takes a URL alone", JSON.stringify(requests[1].body) === JSON.stringify({ url: endpoint.url }));
+  await dh.org.webhooks.update("wh_1", { events: null });
+  check("webhooks.update can reset events to the default (null)", requests[2].method === "PATCH" && requests[2].body.events === null && !("enabled" in requests[2].body));
+
+  const page = await dh.org.webhooks.deliveries("wh_1", { before: "c1", limit: 10 });
+  const q = requests[3].url.searchParams;
+  check("webhooks.deliveries pages", requests[3].url.pathname === "/api/v2/org/webhooks/wh_1/deliveries" && q.get("before") === "c1" && q.get("limit") === "10" && page.deliveries[0].id === "dl_1" && page.next === null);
+  const one = await dh.org.webhooks.delivery("wh_1", "dl_1");
+  check("webhooks.delivery returns one with its body", one.id === "dl_1" && one.body === "{}" && requests[4].method === "GET");
+  const again = await dh.org.webhooks.redeliver("wh_1", "dl_1");
+  check("webhooks.redeliver posts and returns the new attempt", requests[5].method === "POST" && requests[5].url.pathname === "/api/v2/org/webhooks/wh_1/deliveries/dl_1/redeliver" && again.attempt === 2 && again.ok);
+}
+
+{
+  const secret = "whsec_test";
+  const body = JSON.stringify({ id: "evt_1", type: "participant.joined", createdAt: "2026-12-01T00:00:00Z", data: { streamId: "room_1", identity: "a", name: null, kind: "peer" } });
+  const signature = createHmac("sha256", secret).update(body).digest("hex");
+  const fromBytes = await DroidHub.verifyWebhook(Buffer.from(body), [signature], secret);
+  check("verifyWebhook takes the body as bytes and the header as Node gives it", fromBytes.type === "participant.joined" && fromBytes.data.kind === "peer");
+  const parsed = await rejects(DroidHub.verifyWebhook(JSON.parse(body), signature, secret));
+  check("and says so when handed parsed JSON", parsed?.code === "invalid_request");
+}
+
+/* ---------------------------------------------------------------- keys */
+
+{
+  const empty = await rejects(Promise.resolve().then(() => new DroidHub({ key: undefined })));
+  check("a missing key says so", empty?.code === "invalid_key" && /No key/.test(empty.message));
+  const { dh, requests } = stubbed(ok({ kind: "api" }), { key: " dh_api_test\n" });
+  await dh.whoami();
+  check("a key read with stray whitespace still works", requests[0].auth === "Bearer dh_api_test");
+
+  globalThis.window = { document: {} };
+  try {
+    const browser = await rejects(Promise.resolve().then(() => new DroidHub({ key: "dh_api_test" })));
+    check("an API key in a browser is refused", browser?.code === "api_key_in_browser");
+    check("unless it's allowed on purpose", !!new DroidHub({ key: "dh_api_test", dangerouslyAllowBrowser: true }));
+    check("a stream key in a browser is fine", !!new DroidHub({ key: "dh_sk_test" }));
+  } finally {
+    delete globalThis.window;
+  }
+}
+
+/* -------------------------------------------- transports: stand-ins for LiveKit */
+
+const MEDIA = {
+  video: { resolution: "720p", width: 1280, height: 720, framerate: 30, maxBitrateKbps: 1700, codec: "h264", simulcast: false, priority: "framerate" },
+  audio: { quality: "music", maxBitrateKbps: 48, dtx: false, echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+};
+
+const grantWith = (media) => ({
+  transport: { kind: "livekit", url: "wss://media.test", token: "token" },
+  room: { id: "room_1" },
+  identity: "cam",
+  can: ["video.publish", "audio.publish"],
+  video: "main",
+  expiresAt: "2026-12-01T00:00:00Z",
+  ...(media ? { media } : {}),
+});
+
+/** Event names as themselves. */
+const events = new Proxy({}, { get: (_, name) => name });
+
+class FakeRoom {
+  constructor(published) {
+    this.remoteParticipants = new Map();
+    this.metadata = "";
+    this.canPlaybackAudio = true;
+    this.localParticipant = {
+      metadata: "",
+      publishTrack: async (track, options) => {
+        published.push({ track, options });
+        return { sid: `TR_${published.length}`, trackSid: `TR_${published.length}`, track };
+      },
+      unpublishTrack: async () => {},
+      publishData: async () => {},
+    };
+  }
+  on() {}
+  async connect() {}
+  async disconnect() {}
+}
+
+/** @livekit/rtc-node, as far as publishing goes. */
+function fakeRtcNode() {
+  const published = [];
+  const sources = [];
+  const lk = {
+    Room: class extends FakeRoom {
+      constructor() {
+        super(published);
+      }
+    },
+    RoomEvent: events,
+    TrackKind: { KIND_AUDIO: 1, KIND_VIDEO: 2 },
+    TrackSource: { SOURCE_CAMERA: 1, SOURCE_MICROPHONE: 2 },
+    VideoCodec: { VP8: 0, H264: 1, AV1: 2, VP9: 3 },
+    TrackPublishOptions: class {
+      constructor(init) {
+        Object.assign(this, init);
+      }
+    },
+    VideoSource: class {
+      constructor(width, height) {
+        sources.push({ width, height });
+      }
+    },
+    AudioSource: class {
+      constructor(sampleRate, channels) {
+        sources.push({ sampleRate, channels });
+      }
+    },
+    LocalVideoTrack: { createVideoTrack: (name, source) => ({ kind: "video", name, source }) },
+    LocalAudioTrack: { createAudioTrack: (name, source) => ({ kind: "audio", name, source }) },
+  };
+  return { lk, published, sources, last: () => published[published.length - 1].options };
+}
+
+/** livekit-client, as far as publishing goes. */
+function fakeLivekitClient() {
+  const published = [];
+  const lk = {
+    Room: class extends FakeRoom {
+      constructor() {
+        super(published);
+      }
+    },
+    RoomEvent: events,
+    Track: { Kind: { Video: "video", Audio: "audio" }, Source: { Camera: "camera", Microphone: "microphone" } },
+  };
+  return { lk, published, last: () => published[published.length - 1].options };
+}
+
+/** A page's camera, screen and microphone: records what each was asked for. */
+function fakeMediaDevices() {
+  const asked = [];
+  const track = (kind) => ({ kind, stop() {} });
+  const stream = (constraints) => ({
+    getVideoTracks: () => (constraints.video ? [track("video")] : []),
+    getAudioTracks: () => (constraints.audio ? [track("audio")] : []),
+  });
+  const mediaDevices = {
+    getUserMedia: async (constraints) => (asked.push({ via: "getUserMedia", ...constraints }), stream(constraints)),
+    getDisplayMedia: async (constraints) => (asked.push({ via: "getDisplayMedia", ...constraints }), stream(constraints)),
+  };
+  Object.defineProperty(globalThis, "navigator", { value: { mediaDevices }, configurable: true, writable: true });
+  return { asked, last: () => asked[asked.length - 1] };
+}
+
+const same = (a, b) => JSON.stringify(a, (_, v) => (typeof v === "bigint" ? `${v}n` : v)) === JSON.stringify(b, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+
+/* ------------------------------------------------------------------ Node */
+
+{
+  const node = fakeRtcNode();
+  const conn = await connectNode(node.lk, grantWith(MEDIA));
+  check("Node: the connection exposes the grant's media", conn.media?.video.codec === "h264" && conn.media.audio.quality === "music");
+
+  await conn.video.publish({ width: 640, height: 360 });
+  check("Node: video publishes with the room's settings", same(node.last(), {
+    source: 1,
+    videoEncoding: { maxBitrate: 1_700_000n, maxFramerate: 30 },
+    videoCodec: 1,
+    simulcast: false,
+    degradationPreference: 1,
+  }), show(node.last()));
+  check("Node: at the size the frames are pushed", same(node.sources.at(-1), { width: 640, height: 360 }));
+
+  await conn.video.publish({ width: 640, height: 360 }, { resolution: "1080p", codec: "vp9", priority: "resolution", simulcast: true });
+  check("Node: per-call options beat the room's", same(node.last(), {
+    source: 1,
+    videoEncoding: { maxBitrate: 3_000_000n, maxFramerate: 30 },
+    videoCodec: 3,
+    simulcast: true,
+    degradationPreference: 2,
+  }), show(node.last()));
+
+  await conn.video.publish({ width: 640, height: 360 }, { maxBitrateKbps: 900, framerate: 15 });
+  check("Node: an explicit bitrate wins over the scaled one", node.last().videoEncoding.maxBitrate === 900_000n && node.last().videoEncoding.maxFramerate === 15);
+  await conn.video.publish({ width: 640, height: 360 }, { codec: "auto" });
+  check('Node: codec "auto" leaves the codec to rtc-node', !("videoCodec" in node.last()));
+
+  await conn.audio.publish({ sampleRate: 48000, channels: 1 });
+  check("Node: audio publishes with the room's settings", same(node.last(), { source: 2, audioEncoding: { maxBitrate: 48_000n }, dtx: false }), show(node.last()));
+  await conn.audio.publish({ sampleRate: 48000, channels: 2 }, { quality: "studio", dtx: true, echoCancellation: true });
+  check("Node: per-call audio options beat the room's", same(node.last(), { source: 2, audioEncoding: { maxBitrate: 128_000n }, dtx: true }), show(node.last()));
+
+  const count = node.published.length;
+  const bad = await rejects(conn.video.publish({ width: 10, height: 10 }, { resolution: "4k" }));
+  check("Node: an unknown option value is refused before publishing", bad?.code === "invalid_request" && node.published.length === count, bad?.message);
+  const zero = await rejects(conn.video.publish({ width: 10, height: 10 }, { framerate: 0 }));
+  check("Node: so is a framerate of 0", zero?.code === "invalid_request");
+}
+
+{
+  const explicit = { ...MEDIA, video: { ...MEDIA.video, maxBitrateKbps: 1000 } };
+  const node = fakeRtcNode();
+  const conn = await connectNode(node.lk, grantWith(explicit));
+  await conn.video.publish({ width: 1280, height: 720 }, { framerate: 60 });
+  check("Node: a room's own bitrate scales with a new framerate", node.last().videoEncoding.maxBitrate === 1_500_000n && node.last().videoEncoding.maxFramerate === 60, show(node.last().videoEncoding));
+}
+
+{
+  const node = fakeRtcNode();
+  const conn = await connectNode(node.lk, grantWith(null));
+  check("Node, older server: media is null", conn.media === null);
+  await conn.video.publish({ width: 320, height: 180 });
+  check("Node, older server: video publishes as before", same(node.last(), { source: 1 }), show(node.last()));
+  await conn.audio.publish({ sampleRate: 48000, channels: 1 });
+  check("Node, older server: audio publishes as before", same(node.last(), { source: 2 }), show(node.last()));
+  await conn.video.publish({ width: 320, height: 180 }, { codec: "h264" });
+  check("Node, older server: options still apply, alone", same(node.last(), { source: 1, videoCodec: 1 }), show(node.last()));
+  await conn.video.publish({ width: 320, height: 180 }, { framerate: 15 });
+  check("Node, older server: a framerate brings its bitrate", same(node.last(), { source: 1, videoEncoding: { maxBitrate: 1_020_000n, maxFramerate: 15 } }), show(node.last()));
+}
+
+{
+  // The real @livekit/rtc-node (a dev dependency): the options must survive its own encoding.
+  const rtc = await import("@livekit/rtc-node");
+  const { videoPublishOptions, audioPublishOptions } = await import("../dist/transports/livekit-node.js");
+  const encode = (options) => rtc.TrackPublishOptions.fromBinary(options.toBinary()).toJson();
+  const video = encode(videoPublishOptions(rtc, { maxBitrateKbps: 1700, framerate: 30, codec: "h264", simulcast: false, priority: "framerate" }));
+  check("Node: rtc-node encodes the video options as meant", same(video, {
+    videoEncoding: { maxBitrate: "1700000", maxFramerate: 30 },
+    videoCodec: "H264",
+    simulcast: false,
+    source: "SOURCE_CAMERA",
+    degradationPreference: "DEGRADATION_PREFERENCE_MAINTAIN_FRAMERATE",
+  }), show(video));
+  const audio = encode(audioPublishOptions(rtc, { maxBitrateKbps: 48, dtx: false }));
+  check("Node: and the audio options", same(audio, { audioEncoding: { maxBitrate: "48000" }, dtx: false, source: "SOURCE_MICROPHONE" }), show(audio));
+}
+
+/* --------------------------------------------------------------- browser */
+
+{
+  const devices = fakeMediaDevices();
+  const web = fakeLivekitClient();
+  const conn = await connectBrowser(web.lk, grantWith(MEDIA));
+  check("Browser: the connection exposes the grant's media", conn.media?.video.resolution === "720p");
+
+  await conn.video.publish("camera");
+  check("Browser: the camera is asked for the room's size and framerate", same(devices.last(), {
+    via: "getUserMedia",
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+  }), show(devices.last()));
+  check("Browser: video publishes with the room's settings", same(web.last(), {
+    source: "camera",
+    name: "main",
+    videoEncoding: { maxBitrate: 1_700_000, maxFramerate: 30 },
+    videoCodec: "h264",
+    simulcast: false,
+    degradationPreference: "maintain-framerate",
+  }), show(web.last()));
+
+  await conn.video.publish("screen", { resolution: "1080p", framerate: 15, priority: "balanced" });
+  check("Browser: per-call options beat the room's, for capture", same(devices.last(), {
+    via: "getDisplayMedia",
+    video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 15 } },
+  }), show(devices.last()));
+  check("Browser: and for publishing", web.last().videoEncoding.maxBitrate === 1_800_000 && web.last().videoEncoding.maxFramerate === 15 && web.last().degradationPreference === "balanced", show(web.last()));
+
+  const asked = devices.asked.length;
+  await conn.video.publish({ kind: "video", stop() {} }, { simulcast: true });
+  check("Browser: an app's own track isn't captured again", devices.asked.length === asked);
+  check("Browser: but publishes with the settings", web.last().simulcast === true && web.last().videoCodec === "h264");
+
+  await conn.audio.publish("microphone");
+  check("Browser: the microphone is asked for the room's processing", same(devices.last(), {
+    via: "getUserMedia",
+    audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+  }), show(devices.last()));
+  check("Browser: audio publishes with the room's settings", same(web.last(), { source: "microphone", audioPreset: { maxBitrate: 48_000 }, dtx: false }), show(web.last()));
+
+  await conn.audio.publish("microphone", { quality: "music_stereo", echoCancellation: true, dtx: true });
+  check("Browser: per-call audio options beat the room's", same(devices.last().audio, { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: { ideal: 2 } }) && same(web.last(), { source: "microphone", audioPreset: { maxBitrate: 64_000 }, dtx: true }), show([devices.last(), web.last()]));
+}
+
+{
+  const devices = fakeMediaDevices();
+  const web = fakeLivekitClient();
+  const conn = await connectBrowser(web.lk, grantWith(null));
+  check("Browser, older server: media is null", conn.media === null);
+  await conn.video.publish("camera");
+  check("Browser, older server: the camera is captured as before", same(devices.last(), { via: "getUserMedia", video: true }), show(devices.last()));
+  check("Browser, older server: and published as before", same(web.last(), { source: "camera", name: "main" }), show(web.last()));
+  await conn.audio.publish("microphone");
+  check("Browser, older server: the microphone too", same(devices.last(), { via: "getUserMedia", audio: true }) && same(web.last(), { source: "microphone" }), show([devices.last(), web.last()]));
+  await conn.audio.publish("microphone", { noiseSuppression: false });
+  check("Browser, older server: options still apply, alone", same(devices.last(), { via: "getUserMedia", audio: { noiseSuppression: false } }) && same(web.last(), { source: "microphone" }), show([devices.last(), web.last()]));
+  const wrong = await rejects(conn.video.publish("microphone"));
+  check("Browser: video.publish(\"microphone\") is refused without asking for anything", wrong?.code === "invalid_request" && devices.asked.length === 3);
+}
+
+process.exit(summary() ? 1 : 0);

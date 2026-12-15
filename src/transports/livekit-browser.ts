@@ -2,6 +2,7 @@ import type * as LiveKit from "livekit-client";
 import {
   registerTransport,
   type AudioFormat,
+  type AudioPublishOptions,
   type ConnectionState,
   type FrameSource,
   type LocalAudio,
@@ -13,9 +14,11 @@ import {
   type RemoteVideo,
   type RoomConnection,
   type VideoFrame,
+  type VideoPublishOptions,
 } from "../connection.js";
 import { DroidHubError } from "../errors.js";
-import type { Capability, ConnectionGrant, EstopState } from "../types.js";
+import { audioPlan, videoPlan, type AudioPlan, type VideoPlan } from "../media.js";
+import type { Capability, ConnectionGrant, EstopState, GrantMedia } from "../types.js";
 import {
   ConnectionCore,
   dataMessage,
@@ -42,8 +45,10 @@ async function loadLiveKit(): Promise<LK> {
   }
 }
 
-registerTransport("livekit", async (grant) => {
-  const lk = await loadLiveKit();
+registerTransport("livekit", async (grant) => connectBrowser(await loadLiveKit(), grant));
+
+/** Join a room with this livekit-client module (the tests hand in a stand-in). */
+export async function connectBrowser(lk: LK, grant: ConnectionGrant): Promise<RoomConnection> {
   // Small video elements pull small video. Tracks the app hands in stay the
   // app's: unpublishing (ours or the server's) never stops them.
   const room = new lk.Room({ adaptiveStream: true, stopLocalTrackOnUnpublish: false });
@@ -59,7 +64,7 @@ registerTransport("livekit", async (grant) => {
   }
   connection.joined();
   return connection;
-});
+}
 
 class BrowserConnection implements RoomConnection {
   readonly video: RoomConnection["video"];
@@ -141,12 +146,12 @@ class BrowserConnection implements RoomConnection {
     core.events.on("capabilities", () => this.subscriptions());
 
     this.video = {
-      publish: (input) => this.publishVideo(lk, input, grant.video ?? "main"),
+      publish: (input, options) => this.publishVideo(lk, input, grant.video ?? "main", options),
       streams: () => [...this.remote.values()],
       on: (event, handler) => core.videos.on(event, handler),
     };
     this.audio = {
-      publish: (input) => this.publishAudio(lk, input),
+      publish: (input, options) => this.publishAudio(lk, input, options),
       streams: () => [...this.sounds.values()],
       get blocked() {
         return !room.canPlaybackAudio;
@@ -176,6 +181,9 @@ class BrowserConnection implements RoomConnection {
   }
   get estop(): EstopState | null {
     return this.core.estop;
+  }
+  get media(): GrantMedia | null {
+    return this.core.media;
   }
 
   participants(): Participant[] {
@@ -222,7 +230,8 @@ class BrowserConnection implements RoomConnection {
     const sound: RemoteAudio = {
       from: participant.identity,
       track: track.mediaStreamTrack,
-      attach: (element) => (element ? track.attach(element as HTMLMediaElement) : track.attach()) as MediaElementLike,
+      attach: ((element?: MediaElementLike) =>
+        element ? track.attach(element as HTMLMediaElement) : track.attach()) as RemoteAudio["attach"],
       // eslint-disable-next-line require-yield
       async *frames() {
         throw new DroidHubError("unsupported", "frames() is for Node; in a browser, attach() the sound to an element.");
@@ -257,10 +266,15 @@ class BrowserConnection implements RoomConnection {
     return participantFrom(p.identity, p.name, p.metadata);
   }
 
-  private async publishAudio(lk: LK, input: AudioFormat | MediaTrackLike | "microphone"): Promise<LocalAudio> {
+  private async publishAudio(
+    lk: LK,
+    input: AudioFormat | MediaTrackLike | "microphone",
+    options?: AudioPublishOptions
+  ): Promise<LocalAudio> {
     requireCapability(this.can, "audio.publish");
+    const plan = audioPlan(this.core.media?.audio, options);
     // "microphone" asks the user for a track, which this audio then owns.
-    const owned = input === "microphone" ? await captureTrack("microphone") : null;
+    const owned = input === "microphone" ? await captureTrack("microphone", audioConstraints(plan)) : null;
     const track = owned ?? input;
     if (typeof track === "string" || !("kind" in track) || track.kind !== "audio") {
       throw new DroidHubError(
@@ -270,9 +284,10 @@ class BrowserConnection implements RoomConnection {
     }
     let publication: LiveKit.LocalTrackPublication;
     try {
-      publication = await this.room.localParticipant.publishTrack(track as MediaStreamTrack, {
-        source: lk.Track.Source.Microphone,
-      });
+      publication = await this.room.localParticipant.publishTrack(
+        track as MediaStreamTrack,
+        audioPublishOptions(lk, plan)
+      );
     } catch (err) {
       owned?.stop();
       throw err;
@@ -301,11 +316,14 @@ class BrowserConnection implements RoomConnection {
   private async publishVideo(
     lk: LK,
     input: FrameSource | MediaTrackLike | "camera" | "screen",
-    name: string
+    name: string,
+    options?: VideoPublishOptions
   ): Promise<LocalVideo> {
     requireCapability(this.can, "video.publish");
+    const plan = videoPlan(this.core.media?.video, options);
     // "camera" and "screen" ask the user for a track, which this video then owns.
-    const owned = typeof input === "string" ? await captureTrack(input) : null;
+    const owned =
+      input === "camera" || input === "screen" ? await captureTrack(input, videoConstraints(plan)) : null;
     const track = owned ?? input;
     if (typeof track === "string" || !("kind" in track) || track.kind !== "video") {
       throw new DroidHubError(
@@ -315,10 +333,10 @@ class BrowserConnection implements RoomConnection {
     }
     let publication: LiveKit.LocalTrackPublication;
     try {
-      publication = await this.room.localParticipant.publishTrack(track as MediaStreamTrack, {
-        source: lk.Track.Source.Camera,
-        name,
-      });
+      publication = await this.room.localParticipant.publishTrack(
+        track as MediaStreamTrack,
+        videoPublishOptions(lk, name, plan)
+      );
     } catch (err) {
       owned?.stop();
       throw err;
@@ -368,17 +386,69 @@ function permissionOf(participant: LiveKit.Participant): MediaPermission | undef
   };
 }
 
+/* ------------------------------------------- the room's settings, applied */
+
+/** What WebRTC calls each priority: what to keep when bandwidth drops. */
+const DEGRADATION: Record<NonNullable<VideoPlan["priority"]>, RTCDegradationPreference> = {
+  balanced: "balanced",
+  framerate: "maintain-framerate",
+  resolution: "maintain-resolution",
+};
+
+/** Capture constraints for "camera" and "screen": ideal values, so a device that can't is still used. */
+export function videoConstraints(plan: VideoPlan): MediaTrackConstraints | true {
+  const constraints: MediaTrackConstraints = {};
+  if (plan.width !== undefined) constraints.width = { ideal: plan.width };
+  if (plan.height !== undefined) constraints.height = { ideal: plan.height };
+  if (plan.framerate !== undefined) constraints.frameRate = { ideal: plan.framerate };
+  return Object.keys(constraints).length > 0 ? constraints : true;
+}
+
+/** Capture constraints for "microphone". */
+export function audioConstraints(plan: AudioPlan): MediaTrackConstraints | true {
+  const constraints: MediaTrackConstraints = {};
+  if (plan.echoCancellation !== undefined) constraints.echoCancellation = plan.echoCancellation;
+  if (plan.noiseSuppression !== undefined) constraints.noiseSuppression = plan.noiseSuppression;
+  if (plan.autoGainControl !== undefined) constraints.autoGainControl = plan.autoGainControl;
+  if (plan.stereo) constraints.channelCount = { ideal: 2 };
+  return Object.keys(constraints).length > 0 ? constraints : true;
+}
+
+export function videoPublishOptions(lk: LK, name: string, plan: VideoPlan): LiveKit.TrackPublishOptions {
+  const options: LiveKit.TrackPublishOptions = { source: lk.Track.Source.Camera, name };
+  if (plan.maxBitrateKbps !== undefined) {
+    options.videoEncoding = {
+      maxBitrate: Math.round(plan.maxBitrateKbps * 1000),
+      ...(plan.framerate !== undefined ? { maxFramerate: plan.framerate } : {}),
+    };
+  }
+  if (plan.codec) options.videoCodec = plan.codec;
+  if (plan.simulcast !== undefined) options.simulcast = plan.simulcast;
+  if (plan.priority) options.degradationPreference = DEGRADATION[plan.priority];
+  return options;
+}
+
+export function audioPublishOptions(lk: LK, plan: AudioPlan): LiveKit.TrackPublishOptions {
+  const options: LiveKit.TrackPublishOptions = { source: lk.Track.Source.Microphone };
+  if (plan.maxBitrateKbps !== undefined) options.audioPreset = { maxBitrate: Math.round(plan.maxBitrateKbps * 1000) };
+  if (plan.dtx !== undefined) options.dtx = plan.dtx;
+  return options;
+}
+
 /** A track from the user's camera, screen or microphone. */
-async function captureTrack(source: "camera" | "screen" | "microphone"): Promise<MediaStreamTrack> {
+async function captureTrack(
+  source: "camera" | "screen" | "microphone",
+  constraints: MediaTrackConstraints | true
+): Promise<MediaStreamTrack> {
   const media = globalThis.navigator?.mediaDevices;
   if (!media) throw new DroidHubError("unsupported", `This page can't capture the ${source} (it needs a secure context).`);
   try {
     const stream =
       source === "camera"
-        ? await media.getUserMedia({ video: true })
+        ? await media.getUserMedia({ video: constraints })
         : source === "microphone"
-          ? await media.getUserMedia({ audio: true })
-          : await media.getDisplayMedia({ video: true });
+          ? await media.getUserMedia({ audio: constraints })
+          : await media.getDisplayMedia({ video: constraints });
     const [track] = source === "microphone" ? stream.getAudioTracks() : stream.getVideoTracks();
     if (!track) throw new Error(`no ${source} track`);
     return track;

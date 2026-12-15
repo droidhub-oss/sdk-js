@@ -7,11 +7,14 @@
  * rooms; package.json picks the right one.
  */
 export { DroidHub } from "./client.js";
-export type { DroidHubOptions, RoomHandle, Rooms } from "./client.js";
+export type { DroidHubOptions, Events, RoomHandle, Rooms, WebhookEndpointInput } from "./client.js";
 export { DroidHubError } from "./errors.js";
+export type { DroidHubErrorCode } from "./errors.js";
 export type {
+  AudioElementLike,
   AudioFormat,
   AudioFrame,
+  AudioPublishOptions,
   ConnectionState,
   DataMessage,
   FrameSource,
@@ -28,5 +31,6 @@ export type {
   RpcHandler,
   SendOptions,
   VideoFrame,
+  VideoPublishOptions,
 } from "./connection.js";
 export type * from "./types.js";

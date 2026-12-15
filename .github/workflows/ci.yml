@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      # npm ci also builds, through the prepare script.
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      # Unit and type tests: no DroidHub server needed.
+      - run: npm test
+      - name: Check what would be published
+        run: npm pack --dry-run

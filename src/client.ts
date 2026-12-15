@@ -8,14 +8,26 @@ import type {
   ConnectOptions,
   DroidHubWebhookEvent,
   EstopState,
+  EventListOptions,
+  EventPage,
   HlsMode,
   Invitation,
   Member,
   Org,
+  OrgSettings,
+  OrgSettingsPatch,
+  PageOptions,
+  PlatformEventOf,
+  PlatformEventType,
   Room,
   RoomParticipant,
   RoomSession,
+  RoomSettings,
+  RoomSettingsPatch,
   StreamKey,
+  WebhookDelivery,
+  WebhookDeliveryDetail,
+  WebhookDeliveryPage,
   WebhookEndpoint,
   WebhookTestResult,
   WhoAmI,
@@ -34,6 +46,12 @@ export interface DroidHubOptions {
    * or a 502, 503 or 504. Default: 2. Pass 0 to turn retries off.
    */
   maxRetries?: number;
+  /**
+   * An API key acts for your whole organisation, so the client refuses one in
+   * a browser: pages connect with stream keys your server mints. Set this
+   * only for a tool that never leaves trusted hands.
+   */
+  dangerouslyAllowBrowser?: boolean;
 }
 
 /** One room, named by id. Nothing is fetched until you call a method. */
@@ -42,6 +60,13 @@ export interface RoomHandle {
   get(): Promise<Room>;
   update(input: { name?: string; hls?: HlsMode }): Promise<Room>;
   delete(): Promise<void>;
+
+  /** The room's media settings: what it set itself, over its organisation's. */
+  readonly settings: {
+    get(): Promise<RoomSettings>;
+    /** Set fields, or set one to null to inherit the organisation's again. Applies to connections made after it. */
+    update(patch: RoomSettingsPatch): Promise<RoomSettings>;
+  };
 
   /**
    * Latch the e-stop: nobody in the room can send data until it's cleared,
@@ -73,8 +98,9 @@ export interface RoomHandle {
     get(identity: string): Promise<RoomParticipant | null>;
     /**
      * Change what a live connection may do, without it reconnecting: turn its
-     * video.receive and data.publish on or off. video.publish stays as it
-     * connected. Works on connections made through API v2.
+     * receiving, audio.publish (to mute it) and data.publish on or off.
+     * video.publish stays as it connected. Works on connections made through
+     * API v2.
      */
     update(identity: string, input: { can: Capability[] }): Promise<RoomParticipant>;
     /** Disconnect someone. Their key still works: revoke it to keep them out. */
@@ -98,8 +124,32 @@ export interface RoomHandle {
 
 export interface Rooms {
   (id: string): RoomHandle;
-  create(input: { name: string; hls?: HlsMode }): Promise<Room>;
+  /**
+   * Create a room. `hls` defaults to the organisation's `newRooms.hls`
+   * ("off" unless changed); `settings` sets the room's own media settings.
+   */
+  create(input: { name: string; hls?: HlsMode; settings?: RoomSettingsPatch }): Promise<Room>;
   list(): Promise<Room[]>;
+}
+
+/** What happened in the organisation's rooms, kept 30 days, newest first. */
+export interface Events {
+  /** One page. Pass its `next` as `before` for the next one. */
+  list<T extends PlatformEventType = PlatformEventType>(options?: EventListOptions<T>): Promise<EventPage<T>>;
+  /** Every event that matches, page after page: `for await (const event of dh.events.iterate())`. */
+  iterate<T extends PlatformEventType = PlatformEventType>(
+    options?: Omit<EventListOptions<T>, "limit"> & { pageSize?: number }
+  ): AsyncIterableIterator<PlatformEventOf<T>>;
+}
+
+/** A webhook endpoint's settings, as create and update take them. */
+export interface WebhookEndpointInput {
+  url: string;
+  /**
+   * The event types it receives. Leave it out (or null) for every type except
+   * `participant.joined` and `participant.left`, which must be listed.
+   */
+  events?: PlatformEventType[] | null;
 }
 
 const DEFAULT_BASE_URL = "https://platform.droidhub.cloud";
@@ -109,12 +159,14 @@ const DEFAULT_BASE_URL = "https://platform.droidhub.cloud";
  * organisation within its permissions; a stream key acts only inside the
  * room it was minted for.
  *
- *   const dh = new DroidHub({ key: process.env.DROIDHUB_KEY });
+ *   const dh = new DroidHub({ key: process.env.DROIDHUB_API_KEY! });
  *   const room = await dh.room.create({ name: "Support session" });
  *   const conn = await dh.room(room.id).connect({ identity: "host", can: ["video.publish"] });
  */
 export class DroidHub {
   readonly room: Rooms;
+  /** The event log: what happened in the organisation's rooms. Needs rooms:read. */
+  readonly events: Events;
   readonly keys: {
     /** One stream key, by id. */
     get(keyId: string): Promise<StreamKey>;
@@ -125,6 +177,13 @@ export class DroidHub {
     get(): Promise<Org>;
     /** Rename the organisation or change its slug. Needs org:write. */
     update(input: { name?: string; slug?: string }): Promise<Org>;
+    /** Media settings every room inherits, and what new rooms record. */
+    readonly settings: {
+      /** Needs org:read. */
+      get(): Promise<OrgSettings>;
+      /** Set fields, or set one to null to go back to the platform default. Needs org:write. */
+      update(patch: OrgSettingsPatch): Promise<OrgSettings>;
+    };
     readonly keys: {
       list(): Promise<ApiKey[]>;
       get(keyId: string): Promise<ApiKey>;
@@ -164,29 +223,52 @@ export class DroidHub {
       cancel(invitationId: string): Promise<void>;
     };
     readonly webhooks: {
+      /** Every endpoint, with how its latest delivery went. */
       list(): Promise<WebhookEndpoint[]>;
-      /** Register an endpoint. Its signing `secret` is returned once. */
-      create(url: string): Promise<WebhookEndpoint & { secret: string }>;
-      /** Pause (`enabled: false`) or resume deliveries. */
-      update(endpointId: string, input: { enabled: boolean }): Promise<WebhookEndpoint>;
+      /** Register an endpoint (a URL alone takes the default events). Its signing `secret` is returned once. */
+      create(input: WebhookEndpointInput | string): Promise<WebhookEndpoint & { secret: string }>;
+      /** Pause (`enabled: false`) or resume deliveries, or change the events it receives. */
+      update(
+        endpointId: string,
+        input: { enabled?: boolean; events?: PlatformEventType[] | null }
+      ): Promise<WebhookEndpoint>;
       /** Send the endpoint a signed `webhook.test` event now and see how it answered. */
       test(endpointId: string): Promise<WebhookTestResult>;
       delete(endpointId: string): Promise<void>;
+      /** Every attempt to deliver to the endpoint, kept 30 days, newest first. */
+      deliveries(endpointId: string, options?: PageOptions): Promise<WebhookDeliveryPage>;
+      /** One attempt, with the body it sent. */
+      delivery(endpointId: string, deliveryId: string): Promise<WebhookDeliveryDetail>;
+      /** Send the same body again now, as a new attempt, and return how it went. */
+      redeliver(endpointId: string, deliveryId: string): Promise<WebhookDelivery>;
     };
   };
 
   private readonly http: HttpOptions;
 
   constructor(options: DroidHubOptions) {
-    if (!options?.key || !/^dh_(api|sk)_/.test(options.key)) {
-      throw new DroidHubError("invalid_key", "Pass an API key (dh_api_…) or a stream key (dh_sk_…).");
+    const key = typeof options?.key === "string" ? options.key.trim() : "";
+    if (!key) {
+      throw new DroidHubError(
+        "invalid_key",
+        "No key given. Pass an API key (dh_api_…) or a stream key (dh_sk_…); check the environment variable it comes from."
+      );
     }
-    const runtimeFetch = options.fetch ?? globalThis.fetch;
+    if (!/^dh_(api|sk)_/.test(key)) {
+      throw new DroidHubError("invalid_key", "That isn't a DroidHub key. Pass an API key (dh_api_…) or a stream key (dh_sk_…).");
+    }
+    if (key.startsWith("dh_api_") && inBrowser() && !options.dangerouslyAllowBrowser) {
+      throw new DroidHubError(
+        "api_key_in_browser",
+        "API keys act for your whole organisation, so keep them on your server. In a browser, use a stream key your server mints with dh.room(id).keys.create(). For a trusted internal tool, pass dangerouslyAllowBrowser: true."
+      );
+    }
+    const runtimeFetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
     if (!runtimeFetch) throw new DroidHubError("unsupported", "No fetch in this runtime: pass options.fetch.");
     const http: HttpOptions = (this.http = {
-      key: options.key,
+      key,
       baseUrl: (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, ""),
-      fetch: runtimeFetch.bind(globalThis),
+      fetch: runtimeFetch,
       maxRetries: Math.max(0, Math.floor(options.maxRetries ?? 2)),
     });
 
@@ -194,6 +276,14 @@ export class DroidHub {
     room.create = async (input) => (await request<{ room: Room }>(http, "POST", "/rooms", input)).room;
     room.list = async () => (await request<{ rooms: Room[] }>(http, "GET", "/rooms")).rooms;
     this.room = room;
+
+    const listEvents = <T extends PlatformEventType>(options: EventListOptions<T> = {}) =>
+      request<EventPage<T>>(http, "GET", `/events${query({ ...options })}`);
+    this.events = {
+      list: listEvents,
+      iterate: ({ pageSize, ...options } = {}) =>
+        paginate((before) => listEvents({ ...options, before, limit: pageSize }).then((p) => [p.events, p.next]), options.before),
+    };
 
     this.keys = {
       get: async (keyId) => (await request<{ key: StreamKey }>(http, "GET", `/keys/${seg(keyId)}`)).key,
@@ -203,9 +293,14 @@ export class DroidHub {
     const none = async (method: "POST" | "DELETE", path: string) => {
       await request(http, method, path);
     };
+    const hook = (endpointId: string) => `/org/webhooks/${seg(endpointId)}`;
     this.org = {
       get: async () => (await request<{ org: Org }>(http, "GET", "/org")).org,
       update: async (input) => (await request<{ org: Org }>(http, "PATCH", "/org", input)).org,
+      settings: {
+        get: () => request<OrgSettings>(http, "GET", "/org/settings"),
+        update: (patch) => request<OrgSettings>(http, "PATCH", "/org/settings", patch),
+      },
       keys: {
         list: async () => (await request<{ keys: ApiKey[] }>(http, "GET", "/org/keys")).keys,
         get: async (keyId) => (await request<{ key: ApiKey }>(http, "GET", `/org/keys/${seg(keyId)}`)).key,
@@ -232,20 +327,37 @@ export class DroidHub {
       },
       webhooks: {
         list: async () => (await request<{ endpoints: WebhookEndpoint[] }>(http, "GET", "/org/webhooks")).endpoints,
-        create: async (url) =>
-          (await request<{ endpoint: WebhookEndpoint & { secret: string } }>(http, "POST", "/org/webhooks", { url }))
-            .endpoint,
-        update: async (endpointId, input) =>
+        create: async (input) =>
           (
-            await request<{ endpoint: WebhookEndpoint }>(
+            await request<{ endpoint: WebhookEndpoint & { secret: string } }>(
               http,
-              "PATCH",
-              `/org/webhooks/${seg(endpointId)}`,
-              input
+              "POST",
+              "/org/webhooks",
+              typeof input === "string" ? { url: input } : input
             )
           ).endpoint,
-        test: (endpointId) => request(http, "POST", `/org/webhooks/${seg(endpointId)}/test`),
-        delete: (endpointId) => none("DELETE", `/org/webhooks/${seg(endpointId)}`),
+        update: async (endpointId, input) =>
+          (await request<{ endpoint: WebhookEndpoint }>(http, "PATCH", hook(endpointId), input)).endpoint,
+        test: (endpointId) => request(http, "POST", `${hook(endpointId)}/test`),
+        delete: (endpointId) => none("DELETE", hook(endpointId)),
+        deliveries: (endpointId, options = {}) =>
+          request<WebhookDeliveryPage>(http, "GET", `${hook(endpointId)}/deliveries${query({ ...options })}`),
+        delivery: async (endpointId, deliveryId) =>
+          (
+            await request<{ delivery: WebhookDeliveryDetail }>(
+              http,
+              "GET",
+              `${hook(endpointId)}/deliveries/${seg(deliveryId)}`
+            )
+          ).delivery,
+        redeliver: async (endpointId, deliveryId) =>
+          (
+            await request<{ delivery: WebhookDelivery }>(
+              http,
+              "POST",
+              `${hook(endpointId)}/deliveries/${seg(deliveryId)}/redeliver`
+            )
+          ).delivery,
       },
     };
   }
@@ -257,17 +369,26 @@ export class DroidHub {
 
   /**
    * Check a webhook delivery and return its event. Pass the raw request body
-   * (before any JSON parsing), the X-DroidHub-Signature header and the
-   * endpoint's secret. Throws DroidHubError("invalid_signature") if it
-   * doesn't match. Narrow the event by `type` to get its typed `data`.
+   * (a string or the bytes, before any JSON parsing), the
+   * X-DroidHub-Signature header and the endpoint's secret. Throws
+   * DroidHubError("invalid_signature") if it doesn't match. Narrow the event
+   * by `type` to get its typed `data`.
    */
   static async verifyWebhook(
-    rawBody: string,
-    signature: string | null | undefined,
+    rawBody: string | Uint8Array,
+    signature: string | readonly string[] | null | undefined,
     secret: string
   ): Promise<DroidHubWebhookEvent> {
-    if (!signature) throw new DroidHubError("invalid_signature", "Missing X-DroidHub-Signature.", 401);
+    if (typeof rawBody !== "string" && !(rawBody instanceof Uint8Array)) {
+      throw new DroidHubError(
+        "invalid_request",
+        "Pass the raw request body as a string or bytes, before any JSON parsing (in Express, express.raw())."
+      );
+    }
+    const header = typeof signature === "string" ? signature : signature?.[0];
+    if (!header) throw new DroidHubError("invalid_signature", "Missing X-DroidHub-Signature.", 401);
     const encoder = new TextEncoder();
+    const body = typeof rawBody === "string" ? encoder.encode(rawBody) : rawBody;
     const key = await crypto.subtle.importKey(
       "raw",
       encoder.encode(secret),
@@ -275,13 +396,44 @@ export class DroidHub {
       false,
       ["sign"]
     );
-    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(rawBody)));
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new Uint8Array(body)));
     const expected = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
-    const given = signature.trim().toLowerCase();
+    const given = header.trim().toLowerCase();
     let diff = expected.length ^ given.length;
     for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ (given.charCodeAt(i) || 0);
     if (diff !== 0) throw new DroidHubError("invalid_signature", "The signature doesn't match this secret.", 401);
-    return JSON.parse(rawBody) as DroidHubWebhookEvent;
+    return JSON.parse(typeof rawBody === "string" ? rawBody : new TextDecoder().decode(rawBody)) as DroidHubWebhookEvent;
+  }
+}
+
+/** Whether this runs in a web page or a web worker. */
+function inBrowser(): boolean {
+  const g = globalThis as { window?: { document?: unknown }; WorkerGlobalScope?: unknown };
+  return (typeof g.window === "object" && g.window !== null && typeof g.window.document === "object") ||
+    typeof g.WorkerGlobalScope === "function";
+}
+
+/** A query string from the defined values, or "". */
+function query(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [name, value] of Object.entries(params)) {
+    if (value !== undefined) search.set(name, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+/** Every item of a newest-first list, page after page, until a page has no `next`. */
+async function* paginate<T>(
+  page: (before: string | undefined) => Promise<[T[], string | null]>,
+  before?: string
+): AsyncIterableIterator<T> {
+  for (;;) {
+    const [items, next] = await page(before);
+    yield* items;
+    // A cursor that doesn't move would loop forever.
+    if (!next || next === before) return;
+    before = next;
   }
 }
 
@@ -295,6 +447,10 @@ function roomHandle(http: HttpOptions, id: string): RoomHandle {
     update: async (input) => (await request<{ room: Room }>(http, "PATCH", path, input)).room,
     delete: async () => {
       await request(http, "DELETE", path);
+    },
+    settings: {
+      get: () => request<RoomSettings>(http, "GET", `${path}/settings`),
+      update: (patch) => request<RoomSettings>(http, "PATCH", `${path}/settings`, patch),
     },
     estop: async (reason) => {
       const { estop } = await request<{ estop: EstopState }>(

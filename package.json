@@ -1,6 +1,6 @@
 {
   "name": "@droidhub/sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Connect any app to a DroidHub room: send and receive video, audio and real-time data, call methods across the room, and manage rooms, connections, keys and orgs.",
   "license": "MIT",
   "homepage": "https://platform.droidhub.cloud/docs/sdk",
@@ -26,7 +26,8 @@
       "browser": "./dist/browser.js",
       "node": "./dist/node.js",
       "default": "./dist/browser.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",
   "files": [
@@ -47,8 +48,10 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "npm run clean && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepack": "npm run build",
-    "test": "npm run build && node test/node.test.mjs && node test/platform.test.mjs",
+    "prepare": "npm run build",
+    "test": "npm run build && npm run test:types && node test/unit.test.mjs",
+    "test:types": "tsc -p test/types/node.json && tsc -p test/types/browser.json",
+    "test:live": "npm run build && node test/node.test.mjs && node test/platform.test.mjs",
     "test:browser": "npm run build && node test/browser.test.mjs"
   },
   "peerDependencies": {

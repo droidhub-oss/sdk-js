@@ -1,4 +1,13 @@
-import type { Capability, ConnectionGrant, EstopState } from "./types.js";
+import type {
+  AudioQuality,
+  Capability,
+  ConnectionGrant,
+  EstopState,
+  GrantMedia,
+  VideoCodec,
+  VideoPriority,
+  VideoResolution,
+} from "./types.js";
 
 /** Someone else in the room. */
 export interface Participant {
@@ -59,6 +68,45 @@ export interface MediaElementLike {
   srcObject: unknown;
 }
 
+/** An <audio> element where the DOM types are loaded, MediaElementLike elsewhere. */
+export type AudioElementLike = typeof globalThis extends { HTMLAudioElement: { prototype: infer T } }
+  ? T
+  : MediaElementLike;
+
+/**
+ * How one video.publish() call publishes, over the room's settings
+ * (`conn.media`). Leave a field out to keep the room's.
+ */
+export interface VideoPublishOptions {
+  /** Browser: the size "camera" and "screen" capture at. Node sends frames at the size you push. */
+  resolution?: VideoResolution;
+  /** Frames per second: what "camera" and "screen" capture at, and the most the encoder sends. */
+  framerate?: number;
+  /** Changing resolution or framerate without this scales the room's bitrate with them. */
+  maxBitrateKbps?: number;
+  /** "auto" leaves it to the publisher (VP8). */
+  codec?: VideoCodec;
+  /** Send several layers so each viewer gets what its link carries. */
+  simulcast?: boolean;
+  /** What to keep when bandwidth drops: some of both, the framerate, or the resolution. */
+  priority?: VideoPriority;
+}
+
+/**
+ * How one audio.publish() call publishes, over the room's settings
+ * (`conn.media`). Leave a field out to keep the room's.
+ */
+export interface AudioPublishOptions {
+  /** Sets the bitrate: speech 24 kbps, music 48, music_stereo 64, studio 128. */
+  quality?: AudioQuality;
+  /** Send almost nothing during silence. */
+  dtx?: boolean;
+  /** Browser "microphone" capture only: Node sends the sound it's given. */
+  echoCancellation?: boolean;
+  noiseSuppression?: boolean;
+  autoGainControl?: boolean;
+}
+
 /** The connection's link to the room. */
 export type ConnectionState = "connected" | "reconnecting" | "disconnected";
 
@@ -116,7 +164,8 @@ export interface RemoteAudio {
    * Browser: play it through an <audio> element. Without one, an element is
    * made and returned: add it to the page.
    */
-  attach(element?: MediaElementLike): MediaElementLike;
+  attach<E extends MediaElementLike>(element: E): E;
+  attach(): AudioElementLike;
   /** Browser: the underlying MediaStreamTrack. */
   readonly track?: MediaTrackLike;
 }
@@ -156,6 +205,12 @@ export interface RoomConnection {
   readonly state: ConnectionState;
   /** The room's e-stop while it's latched: nobody can send data until it's cleared. */
   readonly estop: EstopState | null;
+  /**
+   * How the room asks connections to publish, from its settings. publish()
+   * applies it; per-call options override it. Null with servers that don't
+   * send it: publishing then uses the transport's defaults.
+   */
+  readonly media: GrantMedia | null;
   /** Everyone else in the room right now. */
   participants(): Participant[];
 
@@ -163,8 +218,9 @@ export interface RoomConnection {
     /**
      * Publish this connection's video: a FrameSource in Node; in a browser a
      * MediaStreamTrack, or "camera" or "screen" to ask the user for one.
+     * Publishes the way the room's settings say; `options` override them.
      */
-    publish(input: FrameSource | MediaTrackLike | "camera" | "screen"): Promise<LocalVideo>;
+    publish(input: FrameSource | MediaTrackLike | "camera" | "screen", options?: VideoPublishOptions): Promise<LocalVideo>;
     /** Video received so far that's still being published. Needs video.receive. */
     streams(): RemoteVideo[];
     on(event: "stream" | "ended", handler: (video: RemoteVideo) => void): Off;
@@ -174,9 +230,10 @@ export interface RoomConnection {
     /**
      * Publish this connection's sound: an AudioFormat in Node, then
      * pushFrame(); in a browser "microphone" to ask the user, or an audio
-     * MediaStreamTrack. Needs audio.publish.
+     * MediaStreamTrack. Needs audio.publish. Publishes the way the room's
+     * settings say; `options` override them.
      */
-    publish(input: AudioFormat | MediaTrackLike | "microphone"): Promise<LocalAudio>;
+    publish(input: AudioFormat | MediaTrackLike | "microphone", options?: AudioPublishOptions): Promise<LocalAudio>;
     /** Sound received so far that's still being published. Needs audio.receive. */
     streams(): RemoteAudio[];
     /**
