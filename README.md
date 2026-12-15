@@ -283,6 +283,16 @@ const failed = deliveries.find((d) => !d.ok);
 if (failed) await dh.org.webhooks.redeliver(endpoint.id, failed.id);
 ```
 
+## Examples
+
+[`examples/`](examples) has small apps that run as they are:
+
+- [camera-to-browser](examples/camera-to-browser): a server mints stream keys;
+  one page publishes the webcam, another watches.
+- [device-control](examples/device-control): a Node device publishes generated
+  video and acts on data messages; a page watches it and sends commands.
+- [webhooks](examples/webhooks): verifying signed webhooks in Express.
+
 ## Reference
 
 ### `new DroidHub({ key, baseUrl?, fetch?, maxRetries?, dangerouslyAllowBrowser? })`
