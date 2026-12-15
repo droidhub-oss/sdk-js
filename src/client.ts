@@ -134,7 +134,11 @@ export class DroidHub {
         permissions: Record<string, string[]>;
         /** Seconds, or "30d", "12h": from a day to a year. Default: no expiry. */
         expiresIn?: number | string;
+        /** A key used only on your servers: no rate limit. Default: false. */
+        server?: boolean;
       }): Promise<{ key: ApiKey; apiKey: string }>;
+      /** Make a key a server key (no rate limit) or not, from its next request. */
+      update(keyId: string, input: { server: boolean }): Promise<ApiKey>;
       delete(keyId: string): Promise<void>;
     };
     /** Managing members (not listing them) needs an API key with every scope. */
@@ -210,6 +214,8 @@ export class DroidHub {
             ...input,
             expiresIn: input.expiresIn === undefined ? undefined : toSeconds(input.expiresIn),
           }),
+        update: async (keyId, input) =>
+          (await request<{ key: ApiKey }>(http, "PATCH", `/org/keys/${seg(keyId)}`, input)).key,
         delete: (keyId) => none("DELETE", `/org/keys/${seg(keyId)}`),
       },
       members: {

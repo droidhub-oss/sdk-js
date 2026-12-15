@@ -87,6 +87,8 @@ export interface ApiKey {
   /** Null for keys created before scopes existed: full access. */
   permissions: Record<string, string[]> | null;
   enabled: boolean;
+  /** A server key: no rate limit. */
+  server: boolean;
   createdAt: Timestamp;
   lastUsedAt: Timestamp | null;
   expiresAt: Timestamp | null;
@@ -128,6 +130,8 @@ export type WhoAmI =
       name: string | null;
       /** Every scope it holds, counting the ones a v1 scope grants. */
       scopes: string[];
+      /** A server key: no rate limit. */
+      server: boolean;
       expiresAt: Timestamp | null;
     }
   | {

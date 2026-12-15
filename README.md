@@ -24,7 +24,8 @@ Every client takes one key, and its permissions decide what works.
 
 - **API key** (`dh_api_…`): belongs to your organisation and acts for it
   within its scopes. Create one in the dashboard or with `dh.org.keys.create`.
-  Keep it on your server.
+  Keep it on your server. Tick **Server key** (or pass `server: true`) and it
+  has no rate limit.
 - **Stream key** (`dh_sk_…`): bound to one room, optionally to one identity,
   optionally with an expiry. It says what a connection may do:
   `video.publish`, `video.receive`, `audio.publish`, `audio.receive`,
@@ -182,7 +183,8 @@ A handler's thrown error reaches the caller as a `DroidHubError` with the same
 `baseUrl` defaults to `https://platform.droidhub.cloud`. The client retries a
 request the API rate-limited (after its `Retry-After`), and reads that hit a
 network error or a 502, 503 or 504, up to `maxRetries` times (default 2; 0
-turns it off).
+turns it off). Each key gets 600 requests a minute, except server keys, which
+have no limit. Stream keys always have it.
 
 `dh.whoami()` returns the key the client was made with and what it can do:
 `{ kind: "api", scopes, … }` or `{ kind: "stream", roomId, identity, can, … }`.
@@ -234,7 +236,7 @@ room is e-stopped (`estopped`), and `sent` is false when the room isn't open.
 | Call | Needs |
 |---|---|
 | `dh.org.get()` / `.update({ name?, slug? })` | `org:read` / `org:write` |
-| `dh.org.keys.list()` / `.get(id)` / `.create({ name, permissions, expiresIn? })` / `.delete(id)` | `org:read` / `org:write` |
+| `dh.org.keys.list()` / `.get(id)` / `.create({ name, permissions, expiresIn?, server? })` / `.update(id, { server })` / `.delete(id)` | `org:read` / `org:write` |
 | `dh.org.members.list()` | `org:read` |
 | `dh.org.members.update(userId, { role })` / `.remove(userId)` | every scope |
 | `dh.org.invitations.list()` | `org:read` |

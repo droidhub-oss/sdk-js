@@ -280,6 +280,12 @@ try {
   check("org.keys.get", (await dh.org.keys.get(monthly.key.id)).name === "SDK expiring");
   const tooShort = await rejects(dh.org.keys.create({ name: "x", permissions: { rooms: ["read"] }, expiresIn: "1h" }));
   check("an API key lasts at least a day", tooShort?.code === "invalid_request");
+  check("a new API key isn't a server key", monthly.key.server === false);
+  const backend = await dh.org.keys.create({ name: "SDK server", permissions: { rooms: ["read"] }, server: true });
+  cleanup.push(() => dh.org.keys.delete(backend.key.id));
+  check("org.keys.create with server: true", backend.key.server === true);
+  check("whoami says it's a server key", (await new DroidHub({ key: backend.apiKey, baseUrl }).whoami()).server === true);
+  check("org.keys.update unticks it", (await dh.org.keys.update(backend.key.id, { server: false })).server === false);
 
   const email = `sdk-test-${Date.now()}@example.com`;
   const invited = await dh.org.invitations.create({ email, role: "admin" });
