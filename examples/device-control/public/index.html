@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Device control</title>
+  <script type="importmap">
+    { "imports": { "@droidhub/sdk": "/sdk/browser.js", "livekit-client": "/livekit/livekit-client.esm.mjs" } }
+  </script>
+  <style>
+    body { font: 16px system-ui, sans-serif; margin: 2rem; }
+    video { width: 100%; max-width: 640px; aspect-ratio: 16 / 9; background: #000; display: block; }
+  </style>
+</head>
+<body>
+  <h1>Device control</h1>
+  <p id="status">Connecting</p>
+  <video autoplay playsinline muted></video>
+  <p>
+    <button data-command="reset">Reset</button>
+    <button data-command="color">Next color</button>
+  </p>
+  <p>Arrow keys move the square.</p>
+
+  <script type="module">
+    import { DroidHub } from "@droidhub/sdk";
+
+    const status = document.querySelector("#status");
+    const video = document.querySelector("video");
+
+    try {
+      // A stream key from the server, then the room.
+      const res = await fetch("/key", { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      const { baseUrl, roomId, key } = await res.json();
+      const conn = await new DroidHub({ key, baseUrl }).room(roomId).connect();
+
+      // The device's video, whether it's already publishing or starts later.
+      const show = (stream) => {
+        stream.attach(video);
+        status.textContent = `Watching ${stream.from}`;
+      };
+      status.textContent = "Waiting for the device";
+      conn.video.streams().forEach(show);
+      conn.video.on("stream", show);
+
+      const send = (topic, payload) =>
+        conn.data.send(topic, payload).catch((err) => (status.textContent = `${err.code}: ${err.message}`));
+
+      addEventListener("keydown", (event) => {
+        if (!event.key.startsWith("Arrow")) return;
+        event.preventDefault();
+        send("key", JSON.stringify({ key: event.key }));
+      });
+      for (const button of document.querySelectorAll("[data-command]")) {
+        button.addEventListener("click", () => send("command", button.dataset.command));
+      }
+    } catch (err) {
+      status.textContent = `${err.code ?? "Error"}: ${err.message}`;
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "droidhub-example-device-control",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "device": "node device.mjs"
+  },
+  "engines": {
+    "node": ">=20.6"
+  },
+  "dependencies": {
+    "@droidhub/sdk": "file:../..",
+    "@livekit/rtc-node": "^1.2.0",
+    "livekit-client": "^2.15.0"
+  }
+}
