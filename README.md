@@ -10,16 +10,10 @@ Works in Node 20 and later and in browsers. The transport underneath is WebRTC
 (LiveKit) today; nothing about it leaks into your code.
 
 ```sh
-npm install github:droidhub-oss/sdk-js
+npm install @droidhub/sdk
 npm install @livekit/rtc-node   # to connect from Node
 npm install livekit-client      # to connect from a browser
 ```
-
-Until the package is on npm, install it from GitHub as above: npm builds it
-on install. npm 11 lists its build among install scripts it skipped; the
-package still arrives built, so there's nothing to approve. Once it's
-published, `npm install @droidhub/sdk` is the way. Either way, you import
-`@droidhub/sdk`.
 
 Only the side that connects needs the second package. A server that only
 manages rooms and keys needs neither. In a browser bundle, install
@@ -467,8 +461,13 @@ npm run test:browser   # in headless Chrome; set CHROME_PATH if it isn't found
 2. Tag that commit and push the tag: `git tag v0.6.0 && git push origin v0.6.0`.
 
 The release workflow builds, tests and publishes to npm with provenance. It
-fails if the tag doesn't match `package.json`. It needs an `NPM_TOKEN`
-repository secret: an npm automation token for the `@droidhub` scope.
+fails if the tag doesn't match `package.json` and skips the publish when that
+version is already on npm. A prerelease version (`0.7.0-beta.1`) is published
+under the `next` dist-tag, so `latest` stays stable.
+
+Publishing uses npm trusted publishing: npm trusts `release.yml` in this
+repository, so no npm token is stored anywhere. The trust is set on the
+package with `npm trust github @droidhub/sdk --file release.yml --repo droidhub-oss/sdk-js --allow-publish`.
 
 ## License
 

@@ -6,7 +6,7 @@ on:
 
 permissions:
   contents: read
-  id-token: write # npm provenance
+  id-token: write # npm trusted publishing and provenance
 
 jobs:
   publish:
@@ -15,9 +15,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
           cache: npm
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@latest
       - name: Check the tag matches package.json
         run: |
           version="$(node -p "require('./package.json').version")"
@@ -25,14 +27,22 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME doesn't match package.json version $version (expected v$version)."
             exit 1
           fi
+      - name: Check whether this version is on npm already
+        id: npm
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$name@$version is already on npm. Nothing to publish."
+          fi
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - name: Publish
+        if: steps.npm.outputs.published != 'true'
         run: |
           version="$(node -p "require('./package.json').version")"
-          # A prerelease (0.6.0-beta.1) goes out as "next", so "latest" stays stable.
+          # A prerelease (0.7.0-beta.1) goes out as "next", so "latest" stays stable.
           case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
           npm publish --provenance --access public --tag "$tag"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
