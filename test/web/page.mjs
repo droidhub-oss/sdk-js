@@ -1,5 +1,5 @@
 // The browser side of test/browser.test.mjs, written only against the SDK.
-import { DroidHub, DroidHubError } from "../../dist/browser.js";
+import { DroidHub, DroidHubError } from "../../packages/sdk/dist/browser.js";
 
 const log = (...parts) => window.__log.push(parts.join(" "));
 window.__log = [];

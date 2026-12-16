@@ -554,10 +554,17 @@ function roomHandle(http: HttpOptions, id: string): RoomHandle {
       const granted = await grant(options);
       const adapter = transportFor(granted.transport.kind);
       if (!adapter) {
-        throw new DroidHubError(
-          "unsupported_transport",
-          `This version of @droidhub/sdk can't connect over "${granted.transport.kind}". Update it.`
-        );
+        // In Node, rooms are joined through @droidhub/sdk-node.
+        const inNode = typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node === "string";
+        throw granted.transport.kind === "livekit" && inNode
+          ? new DroidHubError(
+              "missing_dependency",
+              "Connecting to a room from Node needs @droidhub/sdk-node: npm install @droidhub/sdk-node, and import DroidHub from it."
+            )
+          : new DroidHubError(
+              "unsupported_transport",
+              `This version of @droidhub/sdk can't connect over "${granted.transport.kind}". Update it.`
+            );
       }
       return adapter(granted);
     },

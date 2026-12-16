@@ -1,6 +1,6 @@
 // A device: joins the room with its stream key, publishes a generated test
 // pattern, and moves or recolours a square in it when commands arrive.
-import { DroidHub } from "@droidhub/sdk";
+import { DroidHub } from "@droidhub/sdk-node";
 
 const WIDTH = 640;
 const HEIGHT = 360;

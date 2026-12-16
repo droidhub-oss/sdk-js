@@ -2,7 +2,7 @@
 // makes a room and mints a stream key for each side, the host publishes its
 // screen, and the viewer watches it and sends pointer data back.
 import { createHmac } from "node:crypto";
-import { DroidHub, DroidHubError } from "../dist/node.js";
+import { DroidHub, DroidHubError } from "../packages/sdk-node/dist/index.js";
 import { apiKey, baseUrl, check, rejects, sleep, startHost, summary, waitFor } from "./lib.mjs";
 
 const cleanup = [];

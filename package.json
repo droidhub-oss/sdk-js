@@ -1,76 +1,26 @@
 {
-  "name": "@droidhub/sdk",
-  "version": "0.6.0",
-  "description": "Connect any app to a DroidHub room: send and receive video, audio and real-time data, call methods across the room, and manage rooms, connections, keys and orgs.",
-  "license": "MIT",
-  "homepage": "https://platform.droidhub.cloud/docs/sdk",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/droidhub-oss/sdk-js.git"
-  },
-  "bugs": {
-    "url": "https://github.com/droidhub-oss/sdk-js/issues"
-  },
-  "keywords": [
-    "droidhub",
-    "realtime",
-    "video",
-    "data",
-    "webrtc",
-    "rooms"
-  ],
+  "name": "droidhub-sdk-js",
+  "private": true,
   "type": "module",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "browser": "./dist/browser.js",
-      "node": "./dist/node.js",
-      "default": "./dist/browser.js"
-    },
-    "./package.json": "./package.json"
-  },
-  "types": "./dist/index.d.ts",
-  "files": [
-    "dist"
-  ],
-  "sideEffects": [
-    "./dist/node.js",
-    "./dist/browser.js",
-    "./dist/transports/*.js"
+  "workspaces": [
+    "packages/sdk",
+    "packages/sdk-node"
   ],
   "engines": {
     "node": ">=20"
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "scripts": {
-    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build": "npm run clean && tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
     "prepare": "npm run build",
-    "test": "npm run build && npm run test:types && node test/unit.test.mjs",
+    "build": "npm run build -w @droidhub/sdk && npm run build -w @droidhub/sdk-node",
+    "typecheck": "npm run build -w @droidhub/sdk && npm run typecheck -w @droidhub/sdk-node && npm run typecheck -w @droidhub/sdk",
+    "test": "npm run build && npm run test:types && node test/unit.test.mjs && node test/split.test.mjs",
     "test:types": "tsc -p test/types/node.json && tsc -p test/types/browser.json",
     "test:live": "npm run build && node test/node.test.mjs && node test/platform.test.mjs",
     "test:browser": "npm run build && node test/browser.test.mjs"
   },
-  "peerDependencies": {
-    "@livekit/rtc-node": "^1.2.0",
-    "livekit-client": "^2.15.0"
-  },
-  "peerDependenciesMeta": {
-    "@livekit/rtc-node": {
-      "optional": true
-    },
-    "livekit-client": {
-      "optional": true
-    }
-  },
   "devDependencies": {
-    "@livekit/rtc-node": "^1.2.3",
     "@types/node": "^22.0.0",
     "esbuild": "^0.25.12",
-    "livekit-client": "^2.25.0",
     "puppeteer-core": "^24.43.1",
     "typescript": "^5.9.0"
   }

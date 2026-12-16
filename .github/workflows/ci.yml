@@ -29,4 +29,4 @@ jobs:
       # Unit and type tests: no DroidHub server needed.
       - run: npm test
       - name: Check what would be published
-        run: npm pack --dry-run
+        run: npm pack --dry-run --workspaces

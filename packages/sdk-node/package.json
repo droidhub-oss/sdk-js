@@ -1,0 +1,56 @@
+{
+  "name": "@droidhub/sdk-node",
+  "version": "0.7.0",
+  "description": "@droidhub/sdk for Node apps that join rooms: send and receive video, audio and real-time data from Node. Includes LiveKit's Node SDK.",
+  "license": "MIT",
+  "homepage": "https://platform.droidhub.cloud/docs/sdk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/droidhub-oss/sdk-js.git",
+    "directory": "packages/sdk-node"
+  },
+  "bugs": {
+    "url": "https://github.com/droidhub-oss/sdk-js/issues"
+  },
+  "keywords": [
+    "droidhub",
+    "realtime",
+    "video",
+    "data",
+    "webrtc",
+    "rooms",
+    "node"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": [
+    "./dist/index.js",
+    "./dist/livekit-node.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@droidhub/sdk": "0.7.0",
+    "@livekit/rtc-node": "^1.2.0"
+  }
+}

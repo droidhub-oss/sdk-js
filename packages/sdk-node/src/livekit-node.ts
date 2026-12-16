@@ -1,11 +1,23 @@
 import type * as LiveKit from "@livekit/rtc-node";
 import {
+  ConnectionCore,
+  DroidHubError,
+  audioPlan,
+  dataMessage,
+  participantFrom,
   registerTransport,
+  requireCapability,
+  videoPlan,
   type AudioFormat,
   type AudioFrame,
+  type AudioPlan,
   type AudioPublishOptions,
+  type Capability,
+  type ConnectionGrant,
   type ConnectionState,
+  type EstopState,
   type FrameSource,
+  type GrantMedia,
   type LocalAudio,
   type LocalVideo,
   type MediaTrackLike,
@@ -14,25 +26,19 @@ import {
   type RemoteVideo,
   type RoomConnection,
   type VideoFrame,
+  type VideoPlan,
   type VideoPublishOptions,
-} from "../connection.js";
-import { DroidHubError } from "../errors.js";
-import { audioPlan, videoPlan, type AudioPlan, type VideoPlan } from "../media.js";
-import type { Capability, ConnectionGrant, EstopState, GrantMedia } from "../types.js";
-import { ConnectionCore, dataMessage, participantFrom, requireCapability } from "./shared.js";
+} from "@droidhub/sdk/internal";
 
 /**
- * LiveKit (WebRTC) from Node, through @livekit/rtc-node. Loaded only when a
- * connection is made, so REST-only apps don't need it installed.
+ * LiveKit (WebRTC) from Node, through @livekit/rtc-node. Its native library
+ * loads when the first connection is made, so an app that imports this
+ * package but only manages rooms never loads it.
  */
 
 type LK = typeof LiveKit;
 
-/**
- * Named in a variable, and marked for bundlers to leave alone: an app that
- * only manages rooms builds without @livekit/rtc-node installed, and the
- * native module is never bundled.
- */
+/** Named in a variable, and marked for bundlers to leave alone: the native module is never bundled. */
 const RTC_NODE = "@livekit/rtc-node";
 
 async function loadLiveKit(): Promise<LK> {
@@ -44,7 +50,7 @@ async function loadLiveKit(): Promise<LK> {
     throw new DroidHubError(
       "missing_dependency",
       notInstalled
-        ? "Connecting to a room from Node needs @livekit/rtc-node: npm install @livekit/rtc-node"
+        ? "@livekit/rtc-node is missing. Reinstall @droidhub/sdk-node: npm install @droidhub/sdk-node"
         : `@livekit/rtc-node didn't load on this platform: ${String(err)}`
     );
   }

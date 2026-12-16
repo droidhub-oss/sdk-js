@@ -10,7 +10,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@droidhub/sdk": "file:../..",
+    "@droidhub/sdk": "file:../../packages/sdk",
     "express": "^5.1.0"
   }
 }

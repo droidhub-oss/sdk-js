@@ -39,7 +39,7 @@ export type DroidHubErrorCode =
   | "api_key_in_browser" // an API key in a browser, without dangerouslyAllowBrowser
   | "network_error" // the request never got an answer
   | "http_error" // an answer that wasn't a DroidHub error
-  | "missing_dependency" // @livekit/rtc-node or livekit-client isn't installed
+  | "missing_dependency" // connecting from Node without @droidhub/sdk-node, or a transport library that didn't load
   | "unsupported" // not in this runtime
   | "unsupported_transport" // the server wants a newer SDK
   | "connect_failed" // the room couldn't be joined

@@ -28,8 +28,9 @@ import {
 } from "./shared.js";
 
 /**
- * LiveKit (WebRTC) in the browser, through livekit-client. Loaded only when
- * a connection is made.
+ * LiveKit (WebRTC) in the browser, through livekit-client (a dependency of
+ * this package). Loaded only when a connection is made, so bundlers split it
+ * out of an app that never connects.
  */
 
 type LK = typeof LiveKit;
@@ -40,7 +41,7 @@ async function loadLiveKit(): Promise<LK> {
   } catch {
     throw new DroidHubError(
       "missing_dependency",
-      "Connecting to a room in the browser needs livekit-client: npm install livekit-client"
+      "livekit-client didn't load. Reinstall @droidhub/sdk: npm install @droidhub/sdk"
     );
   }
 }

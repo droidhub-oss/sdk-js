@@ -2,3 +2,4 @@ node_modules/
 dist/
 *.tgz
 examples/*/package-lock.json
+packages/sdk/README.md

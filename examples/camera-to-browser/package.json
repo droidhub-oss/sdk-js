@@ -9,7 +9,6 @@
     "node": ">=20.6"
   },
   "dependencies": {
-    "@droidhub/sdk": "file:../..",
-    "livekit-client": "^2.15.0"
+    "@droidhub/sdk": "file:../../packages/sdk"
   }
 }

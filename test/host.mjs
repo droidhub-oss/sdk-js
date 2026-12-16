@@ -1,7 +1,7 @@
 // A remote desktop host, written only against the SDK: it publishes its
 // "screen" (a solid red frame) and logs the pointer messages it gets.
 //   node test/host.mjs <baseUrl> <streamKey> <roomId>
-import { DroidHub } from "../dist/node.js";
+import { DroidHub } from "../packages/sdk-node/dist/index.js";
 
 const [baseUrl, key, roomId] = process.argv.slice(2);
 // rtc-node on macOS sometimes stalls in ICE against a media server on the same machine: try again.

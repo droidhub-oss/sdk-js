@@ -3,7 +3,7 @@
 // from the server, the e-stop, RPC between connections, sessions, and the
 // org (keys, invitations, members, webhooks), media settings, the event log
 // and webhook deliveries. Needs an API key with every scope.
-import { DroidHub, DroidHubError } from "../dist/node.js";
+import { DroidHub, DroidHubError } from "../packages/sdk-node/dist/index.js";
 import { apiKey, baseUrl, check, rejects, sleep, summary, waitFor } from "./lib.mjs";
 
 const dh = new DroidHub({ key: apiKey, baseUrl });

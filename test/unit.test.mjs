@@ -2,9 +2,9 @@
 // and both transports against stand-ins for LiveKit, to see what they
 // capture and publish with. Run with `npm test` (after a build).
 import { createHmac } from "node:crypto";
-import { DroidHub, DroidHubError } from "../dist/node.js";
-import { connectBrowser } from "../dist/transports/livekit-browser.js";
-import { connectNode } from "../dist/transports/livekit-node.js";
+import { DroidHub, DroidHubError } from "../packages/sdk-node/dist/index.js";
+import { connectBrowser } from "../packages/sdk/dist/transports/livekit-browser.js";
+import { connectNode } from "../packages/sdk-node/dist/livekit-node.js";
 import { check, rejects, summary } from "./check.mjs";
 
 const json = (body, status = 200, headers = {}) =>
@@ -339,7 +339,7 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
 {
   // The real @livekit/rtc-node (a dev dependency): the options must survive its own encoding.
   const rtc = await import("@livekit/rtc-node");
-  const { videoPublishOptions, audioPublishOptions } = await import("../dist/transports/livekit-node.js");
+  const { videoPublishOptions, audioPublishOptions } = await import("../packages/sdk-node/dist/livekit-node.js");
   const encode = (options) => rtc.TrackPublishOptions.fromBinary(options.toBinary()).toJson();
   const video = encode(videoPublishOptions(rtc, { maxBitrateKbps: 1700, framerate: 30, codec: "h264", simulcast: false, priority: "framerate" }));
   check("Node: rtc-node encodes the video options as meant", same(video, {

@@ -6,7 +6,7 @@ import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import puppeteer from "puppeteer-core";
-import { DroidHub } from "../dist/node.js";
+import { DroidHub } from "../packages/sdk-node/dist/index.js";
 import { apiKey, baseUrl, check, sleep, startHost, summary, waitFor } from "./lib.mjs";
 
 const bundled = await build({

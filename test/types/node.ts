@@ -1,5 +1,7 @@
 // The README's server and Node snippets, compiled as an app would compile them
-// (no DOM types). Run by `npm run test:types`; never executed.
+// (no DOM types). Run by `npm run test:types`; never executed. Node apps that
+// join rooms import from @droidhub/sdk-node, which re-exports @droidhub/sdk;
+// a server that only manages rooms can import @droidhub/sdk itself (below).
 import type { IncomingHttpHeaders } from "node:http";
 import {
   DroidHub,
@@ -11,7 +13,12 @@ import {
   type RoomSettings,
   type VideoFrame,
   type WebhookDelivery,
-} from "@droidhub/sdk";
+} from "@droidhub/sdk-node";
+import { DroidHub as ApiOnly, type Room } from "@droidhub/sdk";
+
+// The same client from either package.
+const apiOnly: Room[] = await new ApiOnly({ key: process.env.DROIDHUB_API_KEY! }).room.list();
+const sameClass: typeof ApiOnly = DroidHub;
 
 declare function captureScreenAsRGBA(): VideoFrame;
 declare function moveMouse(x: number, y: number, buttons: number): void;

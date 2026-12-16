@@ -10,16 +10,17 @@ Works in Node 20 and later and in browsers. The transport underneath is WebRTC
 (LiveKit) today; nothing about it leaks into your code.
 
 ```sh
-npm install @droidhub/sdk
-npm install @livekit/rtc-node   # to connect from Node
-npm install livekit-client      # to connect from a browser
+npm install @droidhub/sdk        # servers and web apps
+npm install @droidhub/sdk-node   # Node apps that join rooms
 ```
 
-Only the side that connects needs the second package. A server that only
-manages rooms and keys needs neither. In a browser bundle, install
-`livekit-client` either way: bundlers resolve it at build time.
+`@droidhub/sdk` manages rooms, keys and your organisation, and joins rooms
+from a browser. `@droidhub/sdk-node` is the same SDK for Node apps that join
+rooms, such as a device, a bot or a recorder: it adds a native WebRTC library
+and exports everything `@droidhub/sdk` does, so import `DroidHub` from it
+instead. An app needs one of the two.
 
-The package is ESM. CommonJS can `require()` it on Node 20.19 and later.
+Both packages are ESM. CommonJS can `require()` them on Node 20.19 and later.
 
 ## Keys
 
@@ -60,10 +61,10 @@ const viewer = await dh.room(room.id).keys.create({
 // Send host.streamKey to the host app and viewer.streamKey to the viewer.
 ```
 
-The host (Node) publishes its screen and moves its mouse:
+The host (a Node app) publishes its screen and moves its mouse:
 
 ```ts
-import { DroidHub } from "@droidhub/sdk";
+import { DroidHub } from "@droidhub/sdk-node";
 
 const conn = await new DroidHub({ key: hostStreamKey }).room(roomId).connect();
 
@@ -110,8 +111,8 @@ if (conn.audio.blocked) playButton.onclick = () => conn.audio.unblock();
 muteButton.onclick = () => (mic.muted ? mic.unmute() : mic.mute());
 ```
 
-In Node, sound is 16-bit PCM in and out, for speech synthesis, transcription
-or recording:
+In Node (`@droidhub/sdk-node`), sound is 16-bit PCM in and out, for speech
+synthesis, transcription or recording:
 
 ```ts
 const speaker = await conn.audio.publish({ sampleRate: 48000, channels: 1 });
@@ -283,8 +284,9 @@ if (failed) await dh.org.webhooks.redeliver(endpoint.id, failed.id);
 
 - [camera-to-browser](examples/camera-to-browser): a server mints stream keys;
   one page publishes the webcam, another watches.
-- [device-control](examples/device-control): a Node device publishes generated
-  video and acts on data messages; a page watches it and sends commands.
+- [device-control](examples/device-control): a Node device
+  (`@droidhub/sdk-node`) publishes generated video and acts on data messages;
+  a page watches it and sends commands.
 - [webhooks](examples/webhooks): verifying signed webhooks in Express.
 
 ## Reference
@@ -428,7 +430,7 @@ API asks you to wait, `retryAfter` seconds. `DroidHubErrorCode` lists the codes:
 | `hls_capacity` | 503 | HLS is full for everyone; try again after `retryAfter` |
 | `estopped` | 409 | The room is e-stopped |
 | `api_key_in_browser`, `invalid_key` | 0 | The key, before any request |
-| `missing_dependency` | 0 | Install `@livekit/rtc-node` (Node) or `livekit-client` (browser) |
+| `missing_dependency` | 0 | Connecting from Node with `@droidhub/sdk` alone: install `@droidhub/sdk-node` and import `DroidHub` from it |
 | `connect_failed`, `capture_failed`, `network_error` | 0 | |
 | `rpc_timeout`, `rpc_unknown_method` | 0 | An RPC call nobody answered, or nobody handles |
 
@@ -437,6 +439,9 @@ at once on the free plan. A recording that doesn't fit when a video stream
 starts is skipped and reported by the `camera.hls_refused` webhook.
 
 ## Development
+
+The repository holds both packages as npm workspaces, `packages/sdk` and
+`packages/sdk-node`, versioned and released together.
 
 ```sh
 npm install
@@ -457,17 +462,19 @@ npm run test:browser   # in headless Chrome; set CHROME_PATH if it isn't found
 
 ## Releasing
 
-1. Set the new version in `package.json` (`npm version 0.6.0 --no-git-tag-version`) and merge it to `main`.
-2. Tag that commit and push the tag: `git tag v0.6.0 && git push origin v0.6.0`.
+1. Set the new version in both packages, and `@droidhub/sdk-node`'s dependency
+   on `@droidhub/sdk` to the same version: `npm version 0.8.0 --no-git-tag-version -ws`,
+   then edit `packages/sdk-node/package.json`. Merge it to `main`.
+2. Tag that commit and push the tag: `git tag v0.8.0 && git push origin v0.8.0`.
 
-The release workflow builds, tests and publishes to npm with provenance. It
-fails if the tag doesn't match `package.json` and skips the publish when that
-version is already on npm. A prerelease version (`0.7.0-beta.1`) is published
+The release workflow builds, tests and publishes both packages to npm with
+provenance, `@droidhub/sdk` first. It fails if the tag doesn't match every
+version, and skips a package whose version is already on npm. A prerelease version (`0.7.0-beta.1`) is published
 under the `next` dist-tag, so `latest` stays stable.
 
 Publishing uses npm trusted publishing: npm trusts `release.yml` in this
-repository, so no npm token is stored anywhere. The trust is set on the
-package with `npm trust github @droidhub/sdk --file release.yml --repo droidhub-oss/sdk-js --allow-publish`.
+repository, so no npm token is stored anywhere. The trust is set on each
+package with `npm trust github <package> --file release.yml --repo droidhub-oss/sdk-js --allow-publish`.
 
 ## License
 

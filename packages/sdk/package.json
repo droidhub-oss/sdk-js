@@ -1,0 +1,60 @@
+{
+  "name": "@droidhub/sdk",
+  "version": "0.7.0",
+  "description": "Connect any app to a DroidHub room: send and receive video, audio and real-time data, call methods across the room, and manage rooms, connections, keys and orgs.",
+  "license": "MIT",
+  "homepage": "https://platform.droidhub.cloud/docs/sdk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/droidhub-oss/sdk-js.git",
+    "directory": "packages/sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/droidhub-oss/sdk-js/issues"
+  },
+  "keywords": [
+    "droidhub",
+    "realtime",
+    "video",
+    "data",
+    "webrtc",
+    "rooms"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/browser.js",
+      "node": "./dist/node.js",
+      "default": "./dist/browser.js"
+    },
+    "./internal": {
+      "types": "./dist/internal.d.ts",
+      "default": "./dist/internal.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": [
+    "./dist/browser.js",
+    "./dist/transports/*.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "npm run build && node -e \"require('node:fs').copyFileSync('../../README.md', 'README.md')\""
+  },
+  "dependencies": {
+    "livekit-client": "^2.15.0"
+  }
+}
