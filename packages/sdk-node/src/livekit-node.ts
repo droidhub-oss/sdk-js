@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import type * as LiveKit from "@livekit/rtc-node";
 import {
   ConnectionCore,
@@ -43,9 +44,27 @@ type LK = typeof LiveKit;
 /** Named in a variable, and marked for bundlers to leave alone: the native module is never bundled. */
 const RTC_NODE = "@livekit/rtc-node";
 
+/**
+ * rtc-node logs at debug level, as JSON on stdout, unless NODE_ENV is
+ * production. It doesn't export its logger, so this reaches the module it
+ * loaded (same file, same instance) and sets the level: "warn", or
+ * DROIDHUB_RTC_LOG_LEVEL ("debug" to see everything). Never fails a connect.
+ */
+function quietLiveKit(): void {
+  try {
+    // Its ESM entry re-exports the CommonJS build, whose modules share require's cache.
+    const { log } = createRequire(import.meta.resolve(RTC_NODE))("./log.cjs") as { log?: { level: string } };
+    if (log) log.level = process.env.DROIDHUB_RTC_LOG_LEVEL || "warn";
+  } catch {
+    // A different layout in some rtc-node version: keep its default.
+  }
+}
+
 async function loadLiveKit(): Promise<LK> {
   try {
-    return (await import(/* webpackIgnore: true */ /* @vite-ignore */ RTC_NODE)) as LK;
+    const lk = (await import(/* webpackIgnore: true */ /* @vite-ignore */ RTC_NODE)) as LK;
+    quietLiveKit();
+    return lk;
   } catch (err) {
     const notInstalled =
       (err as { code?: string })?.code === "ERR_MODULE_NOT_FOUND" || /Cannot find (module|package)/.test(String(err));

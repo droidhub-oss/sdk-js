@@ -19,6 +19,12 @@ Versions before 0.6.0 were installed from GitHub and aren't on npm.
 - Types: `Failsafe`, `FailsafeOptions`, `FailsafeReason`, `FailsafeState`.
 - `CHANGELOG.md`, and a GitHub release with these notes for every version.
 
+### Changed
+
+- `@droidhub/sdk-node` no longer prints the WebRTC library's debug logs (JSON
+  on stdout whenever `NODE_ENV` wasn't `production`). It logs warnings and
+  errors; `DROIDHUB_RTC_LOG_LEVEL=debug` brings back the rest.
+
 ## [0.7.0] - 2026-12-16
 
 ### Changed

@@ -26,6 +26,9 @@ that joins rooms from Node, prebuilt for macOS (Apple silicon and Intel),
 Linux (x64 and arm64, glibc) and Windows (x64). A server that only manages
 rooms and keys needs `@droidhub/sdk` alone.
 
+The WebRTC library logs warnings and errors only. Set
+`DROIDHUB_RTC_LOG_LEVEL=debug` to see everything it logs.
+
 Docs: the [SDK README](https://github.com/droidhub-oss/sdk-js#readme) and
 [platform.droidhub.cloud/docs/sdk](https://platform.droidhub.cloud/docs/sdk).
 
