@@ -30,3 +30,10 @@ jobs:
       - run: npm test
       - name: Check what would be published
         run: npm pack --dry-run --workspaces
+      - name: Check the changelog has this version
+        run: |
+          version="$(node -p "require('./packages/sdk/package.json').version")"
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $version. Add \"## [$version] - YYYY-MM-DD\" with what changed."
+            exit 1
+          fi

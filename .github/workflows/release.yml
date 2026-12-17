@@ -5,7 +5,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: read
+  contents: write # the GitHub release
   id-token: write # npm trusted publishing and provenance
 
 jobs:
@@ -32,6 +32,20 @@ jobs:
               exit 1
             fi
           done
+      - name: Read the release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The lines under "## [<version>]", up to the next section or the links at the bottom.
+          awk -v heading="## [$version]" '
+            index($0, heading) == 1 { on = 1; next }
+            on && (/^## / || /^\[[^]]+\]: /) { exit }
+            on { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no section for $version. Add \"## [$version] - YYYY-MM-DD\" with what changed."
+            exit 1
+          fi
+          cat release-notes.md
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
@@ -48,3 +62,14 @@ jobs:
               npm publish --workspace "$pkg" --provenance --access public --tag "$tag"
             fi
           done
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::The GitHub release $GITHUB_REF_NAME already exists. Skipped."
+            exit 0
+          fi
+          case "$version" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md $pre

@@ -464,12 +464,16 @@ npm run test:browser   # in headless Chrome; set CHROME_PATH if it isn't found
 
 1. Set the new version in both packages, and `@droidhub/sdk-node`'s dependency
    on `@droidhub/sdk` to the same version: `npm version 0.8.0 --no-git-tag-version -ws`,
-   then edit `packages/sdk-node/package.json`. Merge it to `main`.
-2. Tag that commit and push the tag: `git tag v0.8.0 && git push origin v0.8.0`.
+   then edit `packages/sdk-node/package.json`.
+2. Add a `## [0.8.0] - YYYY-MM-DD` section to `CHANGELOG.md` with what changed,
+   and a compare link at the bottom. Merge it to `main`.
+3. Tag that commit and push the tag: `git tag v0.8.0 && git push origin v0.8.0`.
 
 The release workflow builds, tests and publishes both packages to npm with
-provenance, `@droidhub/sdk` first. It fails if the tag doesn't match every
-version, and skips a package whose version is already on npm. A prerelease version (`0.7.0-beta.1`) is published
+provenance, `@droidhub/sdk` first, then creates the GitHub release with that
+version's `CHANGELOG.md` section as its notes. It fails before publishing if
+the tag doesn't match every version or the changelog has no section for it,
+and skips a package whose version is already on npm. A prerelease version (`0.7.0-beta.1`) is published
 under the `next` dist-tag, so `latest` stays stable.
 
 Publishing uses npm trusted publishing: npm trusts `release.yml` in this
