@@ -5,6 +5,7 @@
  * depends on one exact version of @droidhub/sdk.
  */
 export * from "./connection.js";
+export * from "./failsafe.js";
 export * from "./media.js";
 export * from "./transports/shared.js";
 export { DroidHubError } from "./errors.js";

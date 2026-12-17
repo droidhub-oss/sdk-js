@@ -217,6 +217,36 @@ conn.on("capabilities", (can) => setControlsEnabled(can.includes("data.publish")
 conn.on("estop", (estop) => showBanner(estop ? `Stopped: ${estop.reason}` : null));
 ```
 
+## Stop when commands stop
+
+A device that moves should stop when its commands stop coming.
+`conn.failsafe()` says when: after `timeoutMs` without input (500 ms by
+default), when the connection sending the input leaves, when the room is
+e-stopped, and when the device's own link drops.
+
+```ts
+const failsafe = conn.failsafe({ topics: ["drive"], timeoutMs: 500 });
+failsafe.on("stop", (reason) => motors.stop()); // "timeout", "sender_left", "estop", "reconnecting", "disconnected"
+failsafe.on("resume", () => console.log("Driving again"));
+
+conn.data.on("drive", (message) => {
+  if (failsafe.state === "active") motors.set(message.json());
+});
+```
+
+- The timer starts with the first input. Drivers keep a device moving by
+  sending at least every `timeoutMs`, repeating the last command when nothing
+  changed: lossy messages (`{ reliable: false }`) at 10 to 20 Hz suit it.
+- `stop` fires once per stop. Input that arrives with the link up and no
+  e-stop makes the failsafe `"active"` again and fires `resume`; reconnecting
+  or clearing the e-stop alone doesn't.
+- Messages still reach your handlers while it's stopped. The `state` check
+  above drops them.
+- The room can take a few seconds to announce that a connection left, so the
+  timer usually stops the device first. `timeoutMs: 0` keeps every reason but
+  the timer.
+- `close()` stops watching; a disconnect closes it too.
+
 ## Request and response
 
 `rpc` calls a method on another connection and waits for its answer, over the
@@ -398,6 +428,7 @@ returns `{ ok, status, error }`.
 | `can`, `on("capabilities", handler)` | What this connection may do now; follows `participants.update`. |
 | `estop`, `on("estop", handler)` | The room's e-stop while latched, `null` once cleared. |
 | `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. |
+| `failsafe({ topics?, timeoutMs? })` | For devices: `state` (`"idle"`, `"active"` or `"stopped"`), `reason`, `on("stop", handler)`, `on("resume", handler)`, `close()`. See [Stop when commands stop](#stop-when-commands-stop). |
 | `disconnect()` | |
 
 In Node, a message sent in a newcomer's first moments (about 3 seconds, before
@@ -473,7 +504,7 @@ The release workflow builds, tests and publishes both packages to npm with
 provenance, `@droidhub/sdk` first, then creates the GitHub release with that
 version's `CHANGELOG.md` section as its notes. It fails before publishing if
 the tag doesn't match every version or the changelog has no section for it,
-and skips a package whose version is already on npm. A prerelease version (`0.7.0-beta.1`) is published
+and skips a package whose version is already on npm. A prerelease version (`0.8.0-beta.1`) is published
 under the `next` dist-tag, so `latest` stays stable.
 
 Publishing uses npm trusted publishing: npm trusts `release.yml` in this

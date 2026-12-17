@@ -15,6 +15,8 @@ import {
   type Capability,
   type ConnectionGrant,
   type ConnectionState,
+  type Failsafe,
+  type FailsafeOptions,
   type EstopState,
   type FrameSource,
   type GrantMedia,
@@ -304,6 +306,10 @@ class NodeConnection implements RoomConnection {
         await source.close().catch(() => {});
       },
     };
+  }
+
+  failsafe(options?: FailsafeOptions): Failsafe {
+    return this.core.failsafe(options);
   }
 
   on(event: string, handler: (value: never) => void): () => void {

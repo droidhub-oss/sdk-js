@@ -7,6 +7,18 @@ minor version can change the API.
 
 Versions before 0.6.0 were installed from GitHub and aren't on npm.
 
+## [0.8.0] - 2026-12-17
+
+### Added
+
+- `conn.failsafe({ topics?, timeoutMs? })` tells a device when to stop moving:
+  no input for `timeoutMs` (default 500 ms), the connection sending input
+  left, the room's e-stop, or the device's link dropping. `on("stop", reason)`
+  fires once per stop and `on("resume")` when input comes back. `state` is
+  `"idle"`, `"active"` or `"stopped"`.
+- Types: `Failsafe`, `FailsafeOptions`, `FailsafeReason`, `FailsafeState`.
+- `CHANGELOG.md`, and a GitHub release with these notes for every version.
+
 ## [0.7.0] - 2026-12-16
 
 ### Changed
@@ -137,5 +149,6 @@ To upgrade a Node app that joins rooms, install `@droidhub/sdk-node`, import
 - First version: rooms, stream keys, connecting, video in and out, real-time
   data, the organisation and webhook verification, from Node and the browser.
 
+[0.8.0]: https://github.com/droidhub-oss/sdk-js/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/droidhub-oss/sdk-js/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/droidhub-oss/sdk-js/releases/tag/v0.6.0

@@ -1,6 +1,6 @@
 {
   "name": "@droidhub/sdk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Connect any app to a DroidHub room: send and receive video, audio and real-time data, call methods across the room, and manage rooms, connections, keys and orgs.",
   "license": "MIT",
   "homepage": "https://platform.droidhub.cloud/docs/sdk",

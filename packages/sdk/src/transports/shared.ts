@@ -1,7 +1,11 @@
 import { DroidHubError } from "../errors.js";
+import { DeviceFailsafe } from "../failsafe.js";
+import { Hub } from "../hub.js";
 import type {
   ConnectionState,
   DataMessage,
+  Failsafe,
+  FailsafeOptions,
   Participant,
   RemoteAudio,
   RemoteVideo,
@@ -11,27 +15,7 @@ import type {
 } from "../connection.js";
 import type { Capability, ConnectionGrant, EstopState, GrantMedia } from "../types.js";
 
-/** A tiny typed event hub: handlers per key, unsubscribe by calling what `on` returns. */
-export class Hub<T> {
-  private handlers = new Map<string, Set<(value: T) => void>>();
-
-  on(key: string, handler: (value: T) => void): () => void {
-    let set = this.handlers.get(key);
-    if (!set) this.handlers.set(key, (set = new Set()));
-    set.add(handler);
-    return () => set.delete(handler);
-  }
-
-  emit(key: string, value: T): void {
-    for (const handler of this.handlers.get(key) ?? []) {
-      try {
-        handler(value);
-      } catch (err) {
-        console.error("[droidhub] handler failed", err);
-      }
-    }
-  }
-}
+export { Hub };
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -261,6 +245,7 @@ export class ConnectionCore {
   readonly audios = new Hub<RemoteAudio | boolean>();
   readonly rpc: { call: Rpc["call"]; handle: Rpc["handle"] };
   private readonly rpcLayer: Rpc;
+  private readonly inputWatchers = new Set<(message: DataMessage) => void>();
 
   constructor(
     grant: ConnectionGrant,
@@ -294,8 +279,20 @@ export class ConnectionCore {
       this.rpcLayer.receive(message);
       return;
     }
+    for (const watch of this.inputWatchers) watch(message);
     this.messages.emit(message.topic, message);
     this.messages.emit("*", message);
+  }
+
+  /** Sees every data message (RPC aside) before the app's handlers do. */
+  watchInput(handler: (message: DataMessage) => void): () => void {
+    this.inputWatchers.add(handler);
+    return () => this.inputWatchers.delete(handler);
+  }
+
+  /** A failsafe on this connection's link, e-stop and input. */
+  failsafe(options?: FailsafeOptions): Failsafe {
+    return new DeviceFailsafe(this, options);
   }
 
   /**

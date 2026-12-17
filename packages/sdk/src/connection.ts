@@ -193,6 +193,44 @@ export interface RemoteVideo {
 
 type Off = () => void;
 
+/**
+ * Why a device should stop: no input for `timeoutMs`, the connection that was
+ * sending it left, the room's e-stop, or this connection's link dropping or
+ * ending.
+ */
+export type FailsafeReason = "timeout" | "sender_left" | "estop" | "reconnecting" | "disconnected";
+
+/** "idle" until the first input, "active" while input arrives, "stopped" from a stop until input comes back. */
+export type FailsafeState = "idle" | "active" | "stopped";
+
+export interface FailsafeOptions {
+  /** Topics whose messages count as input. Default: every topic. */
+  topics?: string[];
+  /**
+   * Stop when no input arrives for this long. Senders keep a device moving by
+   * sending at least this often, repeating the last command when nothing
+   * changed. 0 turns the timer off. Default: 500 ms.
+   */
+  timeoutMs?: number;
+}
+
+/** Tells a device when to stop moving, and when input is back. */
+export interface Failsafe {
+  readonly state: FailsafeState;
+  /** Why it stopped, while it's stopped. */
+  readonly reason: FailsafeReason | null;
+  /**
+   * Stop the actuators. Fires once per stop: on silence or the sender leaving
+   * while active, and on the e-stop or the link dropping at any time. If the
+   * room is already e-stopped when the failsafe is made, it fires right away.
+   */
+  on(event: "stop", handler: (reason: FailsafeReason) => void): Off;
+  /** Input arrived again after a stop, with the link up and no e-stop. */
+  on(event: "resume", handler: () => void): Off;
+  /** Stop watching. A disconnect closes it too. */
+  close(): void;
+}
+
 /** A live connection to a room. */
 export interface RoomConnection {
   readonly roomId: string;
@@ -264,6 +302,14 @@ export interface RoomConnection {
     /** Answer `method` for anyone who calls it. One handler per method; a new one replaces the old. */
     handle(method: string, handler: RpcHandler): Off;
   };
+
+  /**
+   * For devices: say when to stop moving. Data on `topics` is input; the
+   * failsafe stops after `timeoutMs` without any, when its sender leaves, on
+   * the e-stop and when the link drops. Messages still reach your handlers:
+   * check `state === "active"` to ignore input while stopped.
+   */
+  failsafe(options?: FailsafeOptions): Failsafe;
 
   on(
     event: "participant.joined" | "participant.left" | "participant.updated",

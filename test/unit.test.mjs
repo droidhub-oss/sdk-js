@@ -5,7 +5,8 @@ import { createHmac } from "node:crypto";
 import { DroidHub, DroidHubError } from "../packages/sdk-node/dist/index.js";
 import { connectBrowser } from "../packages/sdk/dist/transports/livekit-browser.js";
 import { connectNode } from "../packages/sdk-node/dist/livekit-node.js";
-import { check, rejects, summary } from "./check.mjs";
+import { ConnectionCore, dataMessage } from "../packages/sdk/dist/transports/shared.js";
+import { check, rejects, sleep, summary } from "./check.mjs";
 
 const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
@@ -184,6 +185,7 @@ const events = new Proxy({}, { get: (_, name) => name });
 
 class FakeRoom {
   constructor(published) {
+    FakeRoom.last = this;
     this.remoteParticipants = new Map();
     this.metadata = "";
     this.canPlaybackAudio = true;
@@ -197,7 +199,13 @@ class FakeRoom {
       publishData: async () => {},
     };
   }
-  on() {}
+  on(event, handler) {
+    ((this.handlers ??= {})[event] ??= []).push(handler);
+  }
+  /** Fire a room event, as LiveKit would. */
+  fire(event, ...args) {
+    for (const handler of this.handlers?.[event] ?? []) handler(...args);
+  }
   async connect() {}
   async disconnect() {}
 }
@@ -412,6 +420,166 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
   check("Browser, older server: options still apply, alone", same(devices.last(), { via: "getUserMedia", audio: { noiseSuppression: false } }) && same(web.last(), { source: "microphone" }), show([devices.last(), web.last()]));
   const wrong = await rejects(conn.video.publish("microphone"));
   check("Browser: video.publish(\"microphone\") is refused without asking for anything", wrong?.code === "invalid_request" && devices.asked.length === 3);
+}
+
+/* ------------------------------------------------------------ failsafe */
+
+{
+  const bytes = new TextEncoder().encode("{}");
+  const core = () => new ConnectionCore({ ...grantWith(null), can: ["data.publish"] }, async () => {});
+  const input = (c, topic = "drive", from = "pilot") => c.receive(dataMessage(topic, from, bytes));
+  const estop = (c, on) => c.roomMetadata(on ? JSON.stringify({ droidhub: { estop: { at: "2026-12-17T00:00:00Z", reason: "test" } } }) : "{}");
+  const watch = (c, options) => {
+    const failsafe = c.failsafe(options);
+    const seen = [];
+    failsafe.on("stop", (reason) => seen.push(`stop:${reason}`));
+    failsafe.on("resume", () => seen.push("resume"));
+    return { failsafe, seen };
+  };
+
+  {
+    const c = core();
+    const { failsafe, seen } = watch(c, { timeoutMs: 40 });
+    await sleep(80);
+    check("failsafe: idle until the first input, so silence before it stops nothing", failsafe.state === "idle" && seen.length === 0);
+    input(c);
+    check("failsafe: input makes it active", failsafe.state === "active" && failsafe.reason === null);
+    await sleep(20);
+    input(c);
+    await sleep(25);
+    check("failsafe: input inside the timeout keeps it active", failsafe.state === "active" && seen.length === 0);
+    await sleep(60);
+    check("failsafe: silence stops it once, with timeout", seen.join() === "stop:timeout" && failsafe.state === "stopped" && failsafe.reason === "timeout", seen.join());
+    estop(c, true);
+    check("failsafe: a second reason while stopped doesn't fire again", seen.join() === "stop:timeout");
+    estop(c, false);
+    input(c);
+    check("failsafe: input after a stop resumes it", seen.join() === "stop:timeout,resume" && failsafe.state === "active" && failsafe.reason === null, seen.join());
+    failsafe.close();
+    await sleep(80);
+    check("failsafe: close() stops watching", seen.length === 2);
+  }
+
+  {
+    const c = core();
+    const { failsafe, seen } = watch(c, { topics: ["drive"], timeoutMs: 40 });
+    input(c, "telemetry");
+    check("failsafe: other topics aren't input", failsafe.state === "idle");
+    input(c, "drive");
+    await sleep(20);
+    input(c, "telemetry");
+    await sleep(35);
+    check("failsafe: and don't keep it alive", seen.join() === "stop:timeout", seen.join());
+  }
+
+  {
+    const c = core();
+    const { failsafe } = watch(c, { timeoutMs: 0 });
+    c.receive(dataMessage("dh.rpc", "pilot", new TextEncoder().encode('{"rpc":1,"kind":"res","id":"x","ok":true}')));
+    check("failsafe: RPC isn't input, even with every topic watched", failsafe.state === "idle");
+    input(c, "anything");
+    check("failsafe: every other topic is", failsafe.state === "active");
+  }
+
+  {
+    const c = core();
+    const { failsafe, seen } = watch(c, { timeoutMs: 0 });
+    let stateInHandler;
+    c.messages.on("drive", () => (stateInHandler = failsafe.state));
+    input(c, "drive", "pilot");
+    check("failsafe: it's active before the app's handler sees the input", stateInHandler === "active");
+    await sleep(30);
+    check("failsafe: timeoutMs 0 turns the timer off", failsafe.state === "active");
+    c.events.emit("participant.left", { identity: "viewer" });
+    check("failsafe: someone else leaving changes nothing", failsafe.state === "active");
+    c.events.emit("participant.left", { identity: "pilot" });
+    check("failsafe: the sender leaving stops it", seen.join() === "stop:sender_left", seen.join());
+  }
+
+  {
+    const c = core();
+    const { failsafe, seen } = watch(c, { timeoutMs: 0 });
+    input(c, "drive", null);
+    c.events.emit("participant.left", { identity: "pilot" });
+    check("failsafe: input from a server has no sender to leave", failsafe.state === "active" && seen.length === 0);
+  }
+
+  {
+    const c = core();
+    const { failsafe, seen } = watch(c);
+    estop(c, true);
+    check("failsafe: the e-stop stops it even before any input", seen.join() === "stop:estop" && failsafe.reason === "estop");
+    input(c);
+    check("failsafe: input while e-stopped doesn't resume it", failsafe.state === "stopped" && seen.length === 1);
+    estop(c, false);
+    check("failsafe: clearing the e-stop waits for input", failsafe.state === "stopped");
+    input(c);
+    check("failsafe: then input resumes it", seen.join() === "stop:estop,resume");
+  }
+
+  {
+    const c = core();
+    const { failsafe, seen } = watch(c);
+    input(c);
+    c.link("reconnecting");
+    check("failsafe: the link dropping stops it", seen.join() === "stop:reconnecting");
+    input(c);
+    check("failsafe: input while reconnecting doesn't resume it", failsafe.state === "stopped");
+    c.link("connected");
+    check("failsafe: reconnecting waits for input", failsafe.state === "stopped" && seen.length === 1);
+    input(c);
+    check("failsafe: then input resumes it", seen.join() === "stop:reconnecting,resume");
+    failsafe.close();
+  }
+
+  {
+    const c = core();
+    const { failsafe, seen } = watch(c);
+    input(c);
+    c.link("disconnected", "client");
+    input(c);
+    check("failsafe: a disconnect stops it for good", seen.join() === "stop:disconnected" && failsafe.state === "stopped" && failsafe.reason === "disconnected", seen.join());
+  }
+
+  {
+    const c = core();
+    estop(c, true);
+    const { failsafe, seen } = watch(c);
+    check("failsafe: made in an e-stopped room, it starts stopped", failsafe.state === "stopped" && failsafe.reason === "estop");
+    await Promise.resolve();
+    check("failsafe: and says so to handlers added right after", seen.join() === "stop:estop", seen.join());
+  }
+
+  {
+    const c = core();
+    const bad = await rejects(Promise.resolve().then(() => c.failsafe({ timeoutMs: -1 })));
+    check("failsafe: a negative timeout is refused", bad?.code === "invalid_request");
+    const two = [c.failsafe({ timeoutMs: 0 }), c.failsafe({ timeoutMs: 0 })];
+    input(c);
+    check("failsafe: several on one connection each watch", two.every((f) => f.state === "active"));
+    two.forEach((f) => f.close());
+  }
+
+  // Both transports hand room events to it.
+  {
+    const node = fakeRtcNode();
+    const conn = await connectNode(node.lk, { ...grantWith(null), can: ["data.publish"] });
+    const room = FakeRoom.last;
+    const { failsafe, seen } = watch(conn, { timeoutMs: 0 });
+    room.fire("DataReceived", bytes, { identity: "pilot" }, 0, "drive");
+    room.fire("Reconnecting");
+    check("Node: conn.failsafe follows the room", seen.join() === "stop:reconnecting" && typeof failsafe.close === "function", seen.join());
+    failsafe.close();
+  }
+  {
+    const web = fakeLivekitClient();
+    const conn = await connectBrowser(web.lk, { ...grantWith(null), can: ["data.publish"] });
+    const room = FakeRoom.last;
+    const { seen } = watch(conn, { timeoutMs: 0 });
+    room.fire("DataReceived", bytes, { identity: "pilot" }, 0, "drive");
+    room.fire("ParticipantDisconnected", { identity: "pilot", metadata: "" });
+    check("Browser: conn.failsafe follows the room", seen.join() === "stop:sender_left", seen.join());
+  }
 }
 
 process.exit(summary() ? 1 : 0);

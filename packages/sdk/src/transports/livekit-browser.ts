@@ -4,6 +4,8 @@ import {
   type AudioFormat,
   type AudioPublishOptions,
   type ConnectionState,
+  type Failsafe,
+  type FailsafeOptions,
   type FrameSource,
   type LocalAudio,
   type LocalVideo,
@@ -252,6 +254,10 @@ class BrowserConnection implements RoomConnection {
     const video = this.remoteVideo(track, owner.identity, owner.video ?? publication.trackName ?? "main");
     this.remote.set(publication.trackSid, video);
     this.core.videos.emit("stream", video);
+  }
+
+  failsafe(options?: FailsafeOptions): Failsafe {
+    return this.core.failsafe(options);
   }
 
   on(event: string, handler: (value: never) => void): () => void {

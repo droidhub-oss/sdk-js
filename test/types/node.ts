@@ -7,6 +7,7 @@ import {
   DroidHub,
   DroidHubError,
   type DroidHubErrorCode,
+  type FailsafeReason,
   type GrantMedia,
   type OrgSettings,
   type PlatformEvent,
@@ -25,6 +26,7 @@ declare function moveMouse(x: number, y: number, buttons: number): void;
 declare function synthesize(text: string): AsyncIterable<Int16Array>;
 declare function transcribe(samples: Int16Array): void;
 declare function readBattery(): Promise<number>;
+declare const motors: { stop(): void; set(command: unknown): void };
 declare const hostStreamKey: string;
 declare const roomId: string;
 declare const text: string;
@@ -88,6 +90,18 @@ const handle = dh.room(roomId);
 await handle.participants.update("agent-7", { can: ["video.receive", "data.publish"] });
 await handle.data.send("turn", JSON.stringify({ driver: "agent-7" }));
 await handle.estop("Operator pressed stop");
+
+// Stop when commands stop
+const failsafe = conn.failsafe({ topics: ["drive"], timeoutMs: 500 });
+failsafe.on("stop", (reason) => motors.stop()); // "timeout", "sender_left", "estop", "reconnecting", "disconnected"
+failsafe.on("resume", () => console.log("Driving again"));
+conn.data.on("drive", (message) => {
+  if (failsafe.state === "active") motors.set(message.json());
+});
+const why: FailsafeReason | null = failsafe.reason;
+// @ts-expect-error: not a failsafe reason
+const notAReason: FailsafeReason = "lagging";
+failsafe.close();
 
 // RPC
 conn.rpc.handle("battery", async () => ({ percent: await readBattery() }));

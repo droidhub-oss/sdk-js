@@ -17,6 +17,8 @@ const camera = await conn.video.publish({ width: 1280, height: 720 });
 setInterval(() => camera.pushFrame(nextFrame()), 33); // { width, height, format: "rgba", data }
 
 conn.data.on("command", (message) => handle(message.json()));
+// Stop on 500 ms without commands, the e-stop, or the link dropping.
+conn.failsafe({ topics: ["command"] }).on("stop", () => stopMotors());
 ```
 
 It exports everything `@droidhub/sdk` does and adds the native WebRTC library
