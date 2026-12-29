@@ -7,6 +7,17 @@ minor version can change the API.
 
 Versions before 0.6.0 were installed from GitHub and aren't on npm.
 
+## [Unreleased]
+
+### Fixed
+
+- Reserved topics: `"*"` handlers and failsafes no longer see any topic starting with `dh.` (only `dh.rpc` was left out). A v1 robot's `dh.hb` heartbeat, or a server message on a `dh.` topic, could keep a `"*"` failsafe from stopping. A handler for that exact topic still gets it.
+- Sending on a `dh.` topic is refused with `invalid_request`, as the API now refuses it.
+
+### Added
+
+- Error codes the API sends: `usage_limit_reached` and `spend_cap_reached` (402), `card_required` (402), `recording_in_progress` (409), `safety_unavailable` (503).
+
 ## [0.8.0] - 2026-12-17
 
 ### Added

@@ -477,8 +477,24 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
     const { failsafe } = watch(c, { timeoutMs: 0 });
     c.receive(dataMessage("dh.rpc", "pilot", new TextEncoder().encode('{"rpc":1,"kind":"res","id":"x","ok":true}')));
     check("failsafe: RPC isn't input, even with every topic watched", failsafe.state === "idle");
+    input(c, "dh.hb");
+    input(c, "dh.anything");
+    check("failsafe: no reserved dh.* topic is input (a v1 heartbeat mustn't count as a command)", failsafe.state === "idle");
     input(c, "anything");
     check("failsafe: every other topic is", failsafe.state === "active");
+  }
+
+  {
+    const c = core();
+    const all = [];
+    const exact = [];
+    c.messages.on("*", (m) => all.push(m.topic));
+    c.messages.on("dh.hb", (m) => exact.push(m.topic));
+    input(c, "dh.hb");
+    input(c, "drive");
+    check('reserved topics: "*" doesn\'t see dh.*, a handler for that exact topic does', all.join() === "drive" && exact.join() === "dh.hb", `${all} | ${exact}`);
+    const refused = await rejects(c.send("dh.mine", "x"));
+    check("reserved topics: apps can't send on dh.*", refused?.code === "invalid_request", refused?.code);
   }
 
   {
