@@ -79,6 +79,14 @@ export function requireCapability(can: readonly Capability[], needed: Capability
 
 /** Reserved topic RPC travels on; "*" listeners don't see it. */
 export const RPC_TOPIC = "dh.rpc";
+
+/**
+ * Topics starting with dh. are the platform's own (RPC, v1 heartbeats).
+ * "*" listeners and failsafes never see them, and apps can't send on them:
+ * a dh.* message must never count as a command.
+ */
+export const RESERVED_TOPIC_PREFIX = "dh.";
+export const isReservedTopic = (topic: string) => topic.startsWith(RESERVED_TOPIC_PREFIX);
 const DEFAULT_RPC_TIMEOUT_MS = 10_000;
 
 type RpcRequest = { rpc: 1; kind: "req"; id: string; method: string; from: string; payload: unknown };
@@ -256,7 +264,7 @@ export class ConnectionCore {
     this.media = grant.media ?? null;
     this.can = grant.can;
     this.rpcLayer = new Rpc(grant.identity, (to, envelope) =>
-      this.send(RPC_TOPIC, JSON.stringify(envelope), { to: [to], reliable: true })
+      this.sendAllowed(RPC_TOPIC, JSON.stringify(envelope), { to: [to], reliable: true })
     );
     this.rpc = {
       call: (identity, method, payload, options) => this.rpcLayer.call(identity, method, payload, options),
@@ -266,6 +274,14 @@ export class ConnectionCore {
 
   /** Send on a topic, if this connection may right now. */
   async send(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<void> {
+    if (isReservedTopic(topic)) {
+      throw new DroidHubError("invalid_request", `Topics starting with ${RESERVED_TOPIC_PREFIX} are reserved.`);
+    }
+    await this.sendAllowed(topic, payload, options);
+  }
+
+  /** The checks every send makes, reserved topics included (RPC's own). */
+  private async sendAllowed(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<void> {
     if (this.state === "disconnected") throw new DroidHubError("not_connected", "This connection has ended.");
     requireCapability(this.can, "data.publish");
     if (this.estop) {
@@ -277,6 +293,11 @@ export class ConnectionCore {
   receive(message: DataMessage): void {
     if (message.topic === RPC_TOPIC) {
       this.rpcLayer.receive(message);
+      return;
+    }
+    // Only a handler for that exact topic sees a reserved one: never "*", never a failsafe.
+    if (isReservedTopic(message.topic)) {
+      this.messages.emit(message.topic, message);
       return;
     }
     for (const watch of this.inputWatchers) watch(message);
