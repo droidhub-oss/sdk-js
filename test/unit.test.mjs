@@ -2,10 +2,11 @@
 // and both transports against stand-ins for LiveKit, to see what they
 // capture and publish with. Run with `npm test` (after a build).
 import { createHmac } from "node:crypto";
-import { DroidHub, DroidHubError } from "../packages/sdk-node/dist/index.js";
+import { readFileSync } from "node:fs";
+import { DroidHub, DroidHubError, VERSION } from "../packages/sdk-node/dist/index.js";
 import { connectBrowser } from "../packages/sdk/dist/transports/livekit-browser.js";
 import { connectNode } from "../packages/sdk-node/dist/livekit-node.js";
-import { ConnectionCore, dataMessage } from "../packages/sdk/dist/transports/shared.js";
+import { ConnectionCore, dataMessage, estopFrom } from "../packages/sdk/dist/transports/shared.js";
 import { check, rejects, sleep, summary } from "./check.mjs";
 
 const json = (body, status = 200, headers = {}) =>
@@ -64,6 +65,82 @@ const ok = (body) => () => json(body);
   const { dh } = stubbed(() => json({ error: { code: "room_full", message: "This room is full." } }, 409));
   const full = await rejects(dh.room("room_1").grant({ identity: "late" }));
   check("a full room fails with room_full", full instanceof DroidHubError && full.code === "room_full" && full.status === 409);
+}
+
+/* ------------------------------------------- versions and timeouts */
+
+{
+  const pkg = JSON.parse(readFileSync(new URL("../packages/sdk/package.json", import.meta.url), "utf8"));
+  check("VERSION is the package's version", VERSION === pkg.version, `${VERSION} vs ${pkg.version}`);
+  const headers = [];
+  const dh = new DroidHub({
+    key: "dh_api_test",
+    baseUrl: "https://dh.test",
+    fetch: async (_url, init) => {
+      headers.push(init.headers);
+      return init.method === "GET" ? json({ rooms: [] }) : json({ room: { id: "room_1" } }, 201);
+    },
+  });
+  await dh.room.list();
+  await dh.room.create({ name: "Lab" });
+  check(
+    "VER-2: every request names the SDK in DroidHub-SDK",
+    headers.length === 2 && headers.every((h) => h["DroidHub-SDK"] === `js/${pkg.version}`),
+    JSON.stringify(headers)
+  );
+}
+
+{
+  // A fetch that never answers on its own, but gives up when its signal aborts.
+  const hanging = (calls) => async (_url, init) => {
+    calls.push(init);
+    return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+  };
+  const client = (fetch, options = {}) => new DroidHub({ key: "dh_api_test", baseUrl: "https://dh.test", fetch, ...options });
+
+  const calls = [];
+  const started = Date.now();
+  const read = await rejects(client(hanging(calls), { timeoutMs: 40, maxRetries: 0 }).room.list());
+  check(
+    "ERR-6: a request with no answer within timeoutMs fails with network_error, status 0",
+    read instanceof DroidHubError && read.code === "network_error" && read.status === 0 && Date.now() - started < 1000,
+    read?.message
+  );
+  check("ERR-6: and its fetch is aborted", calls[0]?.signal?.aborted === true);
+
+  const reads = [];
+  await rejects(client(hanging(reads), { timeoutMs: 20 }).room.list());
+  check("ERR-6: a read that timed out is retried", reads.length === 3, `${reads.length} attempts`);
+  const writes = [];
+  const write = await rejects(client(hanging(writes), { timeoutMs: 20 }).room.create({ name: "Lab" }));
+  check("ERR-6: a write that timed out isn't", writes.length === 1 && write?.code === "network_error", `${writes.length} attempts`);
+
+  // An app's own fetch may ignore the signal; the request still ends.
+  const deaf = await rejects(client(() => new Promise(() => {}), { timeoutMs: 20, maxRetries: 0 }).room.list());
+  check("ERR-6: a fetch that ignores the signal still times out", deaf?.code === "network_error");
+  // So does a body that never finishes.
+  const stalled = () => new Response(new ReadableStream({ start() {} }), { status: 200 });
+  const slowBody = await rejects(client(async () => stalled(), { timeoutMs: 20, maxRetries: 0 }).room.list());
+  check("ERR-6: the timeout covers reading the answer", slowBody?.code === "network_error");
+
+  const seen = [];
+  const late = client(async (_url, init) => {
+    seen.push(init.signal);
+    await sleep(30);
+    return json({ rooms: [] });
+  }, { timeoutMs: 0 });
+  check("ERR-6: timeoutMs 0 sets no limit", Array.isArray(await late.room.list()) && seen[0] === undefined);
+  const byDefault = [];
+  await client(async (_url, init) => (byDefault.push(init.signal), json({ rooms: [] }))).room.list();
+  check("ERR-6: by default a request has a limit", byDefault[0] instanceof AbortSignal);
+  const bad = (() => {
+    try {
+      client(async () => json({}), { timeoutMs: -1 });
+    } catch (err) {
+      return err;
+    }
+  })();
+  check("ERR-6: a negative timeoutMs is refused", bad?.code === "invalid_request");
 }
 
 /* -------------------------------------------------------------- events */
@@ -420,6 +497,32 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
   check("Browser, older server: options still apply, alone", same(devices.last(), { via: "getUserMedia", audio: { noiseSuppression: false } }) && same(web.last(), { source: "microphone" }), show([devices.last(), web.last()]));
   const wrong = await rejects(conn.video.publish("microphone"));
   check("Browser: video.publish(\"microphone\") is refused without asking for anything", wrong?.code === "invalid_request" && devices.asked.length === 3);
+}
+
+/* ------------------------------------------------- the room's state */
+
+{
+  const meta = (droidhub) => JSON.stringify({ droidhub });
+  const at = "2026-12-29T10:00:00Z";
+  check("ESTOP-1: no droidhub state, no e-stop", estopFrom(undefined) === null && estopFrom("not json") === null && estopFrom('{"other":1}') === null);
+  check("ESTOP-1: v1, clear", estopFrom(meta({ v: 1, controller: null, estop: null })) === null);
+  const latched = estopFrom(meta({ v: 1, estop: { at, reason: "test" } }));
+  check("ESTOP-1: v1, e-stopped", latched?.at === at && latched?.reason === "test");
+  const older = estopFrom(meta({ estop: { at, reason: null } }));
+  check("ESTOP-4: no v (an older server) reads as usual", older?.at === at && older.reason === null && estopFrom(meta({ estop: null })) === null);
+  for (const v of [2, "1", null, 1.5, true]) {
+    const unknown = estopFrom(meta({ v, estop: null }));
+    check(`ESTOP-4: v ${JSON.stringify(v)} fails safe, as e-stopped, saying to update`, unknown !== null && /update/.test(unknown.reason ?? ""), JSON.stringify(unknown));
+  }
+
+  const c = new ConnectionCore({ ...grantWith(null), can: ["data.publish"] }, async () => {});
+  const seen = [];
+  c.events.on("estop", (e) => seen.push(e));
+  c.roomMetadata(meta({ v: 2, estop: null }));
+  const refused = await rejects(c.send("drive", "{}"));
+  check("ESTOP-4: a room state this SDK can't read e-stops the connection", c.estop !== null && seen.length === 1 && refused?.code === "estopped");
+  c.roomMetadata(meta({ v: 1, estop: null }));
+  check("ESTOP-4: and a readable one clears it", c.estop === null && seen.length === 2 && seen[1] === null);
 }
 
 /* ------------------------------------------------------------ failsafe */

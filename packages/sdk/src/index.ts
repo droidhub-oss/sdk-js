@@ -9,6 +9,7 @@
 export { DroidHub } from "./client.js";
 export type { AuditListOptions, DroidHubOptions, Events, RoomHandle, Rooms, WebhookEndpointInput } from "./client.js";
 export { DroidHubError } from "./errors.js";
+export { VERSION } from "./version.js";
 export type { DroidHubErrorCode } from "./errors.js";
 export type {
   AudioElementLike,

@@ -321,12 +321,14 @@ if (failed) await dh.org.webhooks.redeliver(endpoint.id, failed.id);
 
 ## Reference
 
-### `new DroidHub({ key, baseUrl?, fetch?, maxRetries?, dangerouslyAllowBrowser? })`
+### `new DroidHub({ key, baseUrl?, fetch?, maxRetries?, timeoutMs?, dangerouslyAllowBrowser? })`
 
 `baseUrl` defaults to `https://platform.droidhub.cloud`. The client retries a
 request the API rate-limited (after its `Retry-After`), and reads that hit a
 network error or a 502, 503 or 504, up to `maxRetries` times (default 2; 0
-turns it off). Each key gets 600 requests a minute, except server keys, which
+turns it off). A request with no answer after `timeoutMs` (default 60000; 0
+for no limit) fails with `network_error`, and only reads are retried. Every
+request sends `DroidHub-SDK: js/<version>` (`VERSION`). Each key gets 600 requests a minute, except server keys, which
 have no limit. Stream keys always have it.
 
 `dh.whoami()` returns the key the client was made with and what it can do:
