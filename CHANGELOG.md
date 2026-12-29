@@ -13,6 +13,7 @@ Versions before 0.6.0 were installed from GitHub and aren't on npm.
 
 - Reserved topics: `"*"` handlers and failsafes no longer see any topic starting with `dh.` (only `dh.rpc` was left out). A v1 robot's `dh.hb` heartbeat, or a server message on a `dh.` topic, could keep a `"*"` failsafe from stopping. A handler for that exact topic still gets it.
 - Sending on a `dh.` topic is refused with `invalid_request`, as the API now refuses it.
+- RPC takes the caller from the media server only. A request whose sender isn't known yet (a connection's first moments in the room) is no longer answered as whatever identity it claims in its own `from`, so `ctx.from` can't be spoofed; its caller times out. An answer whose sender isn't known no longer resolves a call.
 
 ### Added
 

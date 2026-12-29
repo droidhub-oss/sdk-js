@@ -485,6 +485,29 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
   }
 
   {
+    // The media server says who sent an RPC message, never the message itself.
+    const sent = [];
+    const c = new ConnectionCore({ ...grantWith(null), can: ["data.publish"] }, async (topic, bytes, options) => {
+      sent.push({ topic, text: new TextDecoder().decode(bytes), to: options?.to });
+    });
+    let called = 0;
+    c.rpc.handle("battery", () => {
+      called++;
+      return 1;
+    });
+    const req = '{"rpc":1,"kind":"req","id":"r1","method":"battery","from":"admin","payload":null}';
+    c.receive(dataMessage("dh.rpc", null, new TextEncoder().encode(req)));
+    await sleep(10);
+    check("rpc: a request whose sender isn't known goes unanswered, whatever it claims", called === 0 && sent.length === 0);
+    const pending = c.rpc.call("rover", "battery", null, { timeoutMs: 60 });
+    await sleep(5);
+    const id = JSON.parse(sent[0].text).id;
+    c.receive(dataMessage("dh.rpc", null, new TextEncoder().encode(`{"rpc":1,"kind":"res","id":"${id}","ok":true,"payload":"forged"}`)));
+    const late = await rejects(pending);
+    check("rpc: an answer whose sender isn't known doesn't resolve a call", late?.code === "rpc_timeout", late?.code);
+  }
+
+  {
     const c = core();
     const all = [];
     const exact = [];

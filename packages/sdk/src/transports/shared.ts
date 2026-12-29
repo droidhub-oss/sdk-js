@@ -160,15 +160,17 @@ class Rpc {
 
     if (envelope.kind === "res") {
       const call = this.pending.get(envelope.id);
-      // Only the connection that was called can answer.
-      if (!call || (message.from !== null && message.from !== call.to)) return;
+      // Only the connection that was called can answer, and only when the media server says it's them.
+      if (!call || message.from === null || message.from !== call.to) return;
       this.pending.delete(envelope.id);
       clearTimeout(call.timer);
       if (envelope.ok) call.resolve(envelope.payload);
       else call.reject(new DroidHubError(envelope.error?.code ?? "rpc_error", envelope.error?.message ?? "The call failed."));
       return;
     }
-    if (envelope.kind === "req") void this.answer(envelope, message.from ?? envelope.from);
+    // The caller is who the media server says sent it, never what the request claims: a request
+    // whose sender isn't known yet (a newcomer's first moments) goes unanswered and its caller times out.
+    if (envelope.kind === "req" && message.from) void this.answer(envelope, message.from);
   }
 
   private async answer(request: RpcRequest, from: string): Promise<void> {
