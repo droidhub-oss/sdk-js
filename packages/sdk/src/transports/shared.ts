@@ -242,7 +242,7 @@ const encoder = new TextEncoder();
 const MAX_TOPIC = 128;
 /** The most a message carries, in bytes. */
 export const MAX_PAYLOAD = 15 * 1024;
-/** Messages kept for an app that is still waiting for connect() to return. */
+/** Messages and comings and goings kept for an app that is still waiting for connect() to return. */
 const MAX_WAITING = 1000;
 
 /** The data link, as the core sends through it. */
@@ -277,14 +277,15 @@ export class ConnectionCore {
 
   private readonly rpcLayer: Rpc;
   private readonly inputWatchers = new Set<(message: DataMessage) => void>();
-  private readonly roster = new Map<string, Participant>();
+  /** Everyone else in the room; null until it's joined. */
+  private roster: Map<string, Participant> | null = null;
   /** What the platform grants, and which of it the media server already allows. */
   private granted: readonly Capability[];
   private allowed: (capability: Capability) => boolean = () => true;
   /** What's down right now: the data link, the media session. */
   private readonly down = new Set<"data" | "media">();
-  /** Messages that arrived before connect() returned; null once it has. */
-  private waiting: DataMessage[] | null = [];
+  /** What happened before connect() returned, in order; null once it has. */
+  private waiting: Array<() => void> | null = [];
 
   constructor(
     grant: ConnectionGrant,
@@ -335,7 +336,7 @@ export class ConnectionCore {
 
   receive(message: DataMessage): void {
     if (this.waiting) {
-      if (this.waiting.length < MAX_WAITING) this.waiting.push(message);
+      if (this.waiting.length < MAX_WAITING) this.waiting.push(() => this.receive(message));
       return;
     }
     if (message.topic === RPC_TOPIC) {
@@ -356,7 +357,7 @@ export class ConnectionCore {
   start(): void {
     const waiting = this.waiting ?? [];
     this.waiting = null;
-    for (const message of waiting) this.receive(message);
+    for (const tell of waiting) tell();
   }
 
   /** Sees every data message (RPC aside) before the app's handlers do. */
@@ -373,26 +374,35 @@ export class ConnectionCore {
   /* --------------------------------------------------------- the room */
 
   participants(): Participant[] {
-    return [...this.roster.values()];
+    return [...(this.roster?.values() ?? [])];
   }
 
   /** The room as it is on joining, or on coming back: whatever changed meanwhile is announced. */
   joined(room: LinkSnapshot): void {
     const now = new Map(room.participants.map((p) => [p.identity, p]));
-    for (const p of [...this.roster.values()]) if (!now.has(p.identity)) this.participant("left", p);
+    const had = this.roster ?? now;
+    this.roster = now;
+    for (const p of had.values()) if (!now.has(p.identity)) this.tell("participant.left", p);
     for (const p of now.values()) {
-      const had = this.roster.get(p.identity);
-      if (!had) this.participant("joined", p);
-      else if (JSON.stringify(had) !== JSON.stringify(p)) this.participant("updated", p);
+      const before = had.get(p.identity);
+      if (!before) this.tell("participant.joined", p);
+      else if (JSON.stringify(before) !== JSON.stringify(p)) this.tell("participant.updated", p);
     }
     this.setPaused(room.paused);
     this.setGranted(room.can);
   }
 
   participant(change: "joined" | "left" | "updated", participant: Participant): void {
+    this.roster ??= new Map();
     if (change === "left") this.roster.delete(participant.identity);
     else this.roster.set(participant.identity, participant);
-    this.events.emit(`participant.${change}`, participant);
+    this.tell(`participant.${change}`, participant);
+  }
+
+  /** In order with the messages: a failsafe must see a command before it sees its sender leave. */
+  private tell(event: string, participant: Participant): void {
+    if (this.waiting) this.waiting.push(() => this.events.emit(event, participant));
+    else this.events.emit(event, participant);
   }
 
   setPaused(paused: PauseState | null): void {

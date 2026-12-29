@@ -42,15 +42,19 @@ const record = (conn) => {
     ready(relay, { can: ["data.publish"], participants: [{ identity: "pilot", name: "Pilot", can: ["data.publish"], video: null }] }),
     { t: "data", topic: "hi", from: "pilot", text: "early" },
     { t: "data", topic: "bin", from: null, b64: "AAEC" },
+    { t: "left", participant: { identity: "pilot", name: "Pilot", can: ["data.publish"], video: null } },
   ];
   const conn = await joinRoom(grant());
   const relay = FakeRelay.last;
   const got = [];
+  const failsafe = conn.failsafe({ topics: ["hi"], timeoutMs: 0 });
+  conn.on("participant.joined", (p) => got.push(`joined ${p.identity}`));
   conn.data.on("*", (m) => got.push([m.topic, m.from, m.topic === "bin" ? [...m.bytes].join() : m.text()].join(" ")));
   check("it says hello with the grant's token, and who it is", relay.hello.v === 2 && relay.hello.token === "grant-token" && /^js\//.test(relay.hello.sdk) && !("ticket" in relay.hello));
-  check("participants() is everyone the relay named", conn.participants().length === 1 && conn.participants()[0].name === "Pilot");
+  check("participants() is who's there now", conn.participants().length === 0);
   await sleep(5);
   check("messages from before connect() returned reach a handler added right after", got.join("|") === "hi pilot early|bin  0,1,2", got.join("|"));
+  check("in order with who left since: a command isn't replayed after its sender went", failsafe.reason === "sender_left", failsafe.state);
 
   await conn.data.send("drive", '{"l":1}', { reliable: false, to: ["pilot"] });
   await conn.data.send("blob", new Uint8Array([0, 1, 2]));
