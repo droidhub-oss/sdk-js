@@ -1,6 +1,7 @@
-import { transportFor, type RoomConnection, type SendOptions } from "./connection.js";
+import type { RoomConnection, SendOptions } from "./connection.js";
 import { DroidHubError } from "./errors.js";
 import { request, seg, toBase64, toSeconds, type HttpOptions } from "./http.js";
+import { joinRoom } from "./room.js";
 import type {
   ApiKey,
   ApiUsage,
@@ -11,7 +12,6 @@ import type {
   ConnectionGrant,
   ConnectOptions,
   DroidHubWebhookEvent,
-  EstopState,
   EventListOptions,
   EventPage,
   HlsMode,
@@ -21,6 +21,7 @@ import type {
   OrgSettings,
   OrgSettingsPatch,
   PageOptions,
+  PauseState,
   PlatformEventOf,
   PlatformEventType,
   Room,
@@ -80,13 +81,14 @@ export interface RoomHandle {
   };
 
   /**
-   * Latch the e-stop: nobody in the room can send data until it's cleared,
-   * including connections that join meanwhile. Calling it again keeps the
-   * first time and reason.
+   * Pause the room: nobody in it can send data until it's resumed, including
+   * connections that join meanwhile. Video and audio carry on. Every
+   * connection has it by the time this returns. Pausing again keeps the first
+   * time and reason.
    */
-  estop(reason?: string): Promise<EstopState>;
-  /** Clear the e-stop: every connection gets back the data permission it was granted. */
-  clearEstop(): Promise<void>;
+  pause(reason?: string): Promise<PauseState>;
+  /** Resume a paused room: every connection gets back the data permission it was granted. */
+  resume(): Promise<void>;
   /** The room's live periods, newest first. */
   sessions(): Promise<RoomSession[]>;
 
@@ -514,17 +516,12 @@ function roomHandle(http: HttpOptions, id: string): RoomHandle {
       get: () => request<RoomSettings>(http, "GET", `${path}/settings`),
       update: (patch) => request<RoomSettings>(http, "PATCH", `${path}/settings`, patch),
     },
-    estop: async (reason) => {
-      const { estop } = await request<{ estop: EstopState }>(
-        http,
-        "POST",
-        `${path}/estop`,
-        reason === undefined ? undefined : { reason }
-      );
-      return estop;
+    pause: async (reason) => {
+      const body = reason === undefined ? undefined : { reason };
+      return (await request<{ paused: PauseState }>(http, "POST", `${path}/pause`, body)).paused;
     },
-    clearEstop: async () => {
-      await request(http, "DELETE", `${path}/estop`);
+    resume: async () => {
+      await request(http, "DELETE", `${path}/pause`);
     },
     sessions: async () => (await request<{ sessions: RoomSession[] }>(http, "GET", `${path}/sessions`)).sessions,
     keys: {
@@ -565,23 +562,6 @@ function roomHandle(http: HttpOptions, id: string): RoomHandle {
       },
     },
     grant,
-    connect: async (options) => {
-      const granted = await grant(options);
-      const adapter = transportFor(granted.transport.kind);
-      if (!adapter) {
-        // In Node, rooms are joined through @droidhub/sdk-node.
-        const inNode = typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node === "string";
-        throw granted.transport.kind === "livekit" && inNode
-          ? new DroidHubError(
-              "missing_dependency",
-              "Connecting to a room from Node needs @droidhub/sdk-node: npm install @droidhub/sdk-node, and import DroidHub from it."
-            )
-          : new DroidHubError(
-              "unsupported_transport",
-              `This version of @droidhub/sdk can't connect over "${granted.transport.kind}". Update it.`
-            );
-      }
-      return adapter(granted);
-    },
+    connect: async (options) => joinRoom(await grant(options)),
   };
 }

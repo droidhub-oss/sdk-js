@@ -18,7 +18,7 @@ data, so the device needs nothing else to take commands. The page's key allows
 
 ## Run
 
-You need Node 20.6 or later and an API key with `rooms:write` and `keys:write`.
+You need Node 22 or later and an API key with `rooms:write` and `keys:write`.
 
 ```sh
 # Once, from the repository root: installs and builds the SDK

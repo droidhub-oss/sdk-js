@@ -1,5 +1,5 @@
 import { DroidHubError } from "./errors.js";
-import { VERSION } from "./version.js";
+import { SDK_HEADER } from "./version.js";
 
 export type HttpOptions = {
   key: string;
@@ -10,9 +10,6 @@ export type HttpOptions = {
   /** How long one attempt may take, answer included, before it fails with network_error. 0: no limit. */
   timeoutMs: number;
 };
-
-/** Names this SDK to the API (VER-2). Browsers don't let a page set User-Agent. */
-export const SDK_HEADER = `js/${VERSION}`;
 
 type Method = "GET" | "POST" | "PATCH" | "DELETE";
 

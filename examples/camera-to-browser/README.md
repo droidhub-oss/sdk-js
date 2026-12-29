@@ -9,7 +9,7 @@ keys, so the API key never reaches a browser.
 
 ## Run
 
-You need Node 20.6 or later and an API key with `rooms:write` and `keys:write`.
+You need Node 22 or later and an API key with `rooms:write` and `keys:write`.
 
 ```sh
 # Once, from the repository root: installs and builds the SDK

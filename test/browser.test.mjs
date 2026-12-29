@@ -188,15 +188,15 @@ try {
   const heardBack = await waitFor("Node to hear it again", async () => nodeRpc.audio.streams().some((s) => s.from === "browser-app-mic"), 10000).catch(() => false);
   check("and it's heard again", heardBack);
 
-  /* ---------------------------- e-stop and capability changes reach the page */
+  /* ---------------------------- the pause and capability changes reach the page */
   const pageLog = () => page.evaluate(() => window.__log);
-  await dh.room(room.id).estop("browser test");
-  await waitFor("the page to hear the e-stop", async () => (await pageLog()).includes("ESTOP browser test"), 10000);
-  check('the page hears the e-stop ("estop")', true);
-  check("and can't send while it's latched", (await page.evaluate(() => window.trySend())) === "estopped");
-  await dh.room(room.id).clearEstop();
-  await waitFor("the page to hear it cleared", async () => (await pageLog()).includes("ESTOP cleared"), 10000);
-  check("and hears it cleared", (await page.evaluate(() => window.trySend())) === "sent");
+  await dh.room(room.id).pause("browser test");
+  await waitFor("the page to hear the pause", async () => (await pageLog()).includes("PAUSED browser test"), 10000);
+  check('the page hears the pause ("paused")', true);
+  check("and can't send while it's paused", (await page.evaluate(() => window.trySend())) === "room_paused");
+  await dh.room(room.id).resume();
+  await waitFor("the page to hear it resumed", async () => (await pageLog()).includes("PAUSED resumed"), 10000);
+  check("and hears it resumed", (await page.evaluate(() => window.trySend())) === "sent");
   await dh.room(room.id).participants.update("browser-viewer", { can: ["video.receive"] });
   await waitFor("the page to hear its new capabilities", async () => (await pageLog()).includes("CAN video.receive"), 10000);
   check('the page hears its capabilities change ("capabilities")', (await page.evaluate(() => window.trySend())) === "insufficient_capability");

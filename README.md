@@ -6,21 +6,23 @@ your organisation. What the video and the data mean is up to your app: a remote
 desktop sends its screen and takes pointer data, a robot sends its cameras and
 takes drive commands, a sensor rig sends telemetry.
 
-Works in Node 20 and later and in browsers. The transport underneath is WebRTC
-(LiveKit) today; nothing about it leaks into your code.
+Works in Node 22 and later and in browsers. Data goes over a WebSocket; video
+and audio go over WebRTC (LiveKit) today, and nothing about either leaks into
+your code.
 
 ```sh
 npm install @droidhub/sdk        # servers and web apps
-npm install @droidhub/sdk-node   # Node apps that join rooms
+npm install @droidhub/sdk-node   # Node apps with video or audio
 ```
 
-`@droidhub/sdk` manages rooms, keys and your organisation, and joins rooms
-from a browser. `@droidhub/sdk-node` is the same SDK for Node apps that join
-rooms, such as a device, a bot or a recorder: it adds a native WebRTC library
-and exports everything `@droidhub/sdk` does, so import `DroidHub` from it
-instead. An app needs one of the two.
+`@droidhub/sdk` manages rooms, keys and your organisation, joins rooms from a
+browser, and joins them from Node for data alone. `@droidhub/sdk-node` is the
+same SDK for Node apps that send or receive video and audio, such as a device,
+a bot or a recorder: it adds a native WebRTC library and exports everything
+`@droidhub/sdk` does, so import `DroidHub` from it instead. An app needs one
+of the two.
 
-Both packages are ESM. CommonJS can `require()` them on Node 20.19 and later.
+Both packages are ESM. CommonJS can `require()` them too.
 
 ## Keys
 
@@ -206,27 +208,32 @@ async function handOver(from: string | null, to: string) {
   await room.data.send("turn", JSON.stringify({ driver: to }));
 }
 
-// Stop everything, whoever is driving.
-await room.estop("Operator pressed stop");
+// Nobody sends anything until it's resumed.
+await room.pause("Maintenance");
+await room.resume();
 ```
 
 Each connection hears about it:
 
 ```ts
 conn.on("capabilities", (can) => setControlsEnabled(can.includes("data.publish")));
-conn.on("estop", (estop) => showBanner(estop ? `Stopped: ${estop.reason}` : null));
+conn.on("paused", (paused) => showBanner(paused ? `Paused: ${paused.reason}` : null));
 ```
+
+Pausing holds back data, not video and audio, and every connection has it by
+the time the call returns. It works over the network: it isn't an emergency
+stop, which a machine needs on the machine itself.
 
 ## Stop when commands stop
 
 A device that moves should stop when its commands stop coming.
 `conn.failsafe()` says when: after `timeoutMs` without input (500 ms by
 default), when the connection sending the input leaves, when the room is
-e-stopped, and when the device's own link drops.
+paused, and when the device's own link drops.
 
 ```ts
 const failsafe = conn.failsafe({ topics: ["drive"], timeoutMs: 500 });
-failsafe.on("stop", (reason) => motors.stop()); // "timeout", "sender_left", "estop", "reconnecting", "disconnected"
+failsafe.on("stop", (reason) => motors.stop()); // "timeout", "sender_left", "paused", "reconnecting", "disconnected"
 failsafe.on("resume", () => console.log("Driving again"));
 
 conn.data.on("drive", (message) => {
@@ -237,20 +244,19 @@ conn.data.on("drive", (message) => {
 - The timer starts with the first input. Drivers keep a device moving by
   sending at least every `timeoutMs`, repeating the last command when nothing
   changed: lossy messages (`{ reliable: false }`) at 10 to 20 Hz suit it.
-- `stop` fires once per stop. Input that arrives with the link up and no
-  e-stop makes the failsafe `"active"` again and fires `resume`; reconnecting
-  or clearing the e-stop alone doesn't.
+- `stop` fires once per stop. Input that arrives with the link up and the room
+  not paused makes the failsafe `"active"` again and fires `resume`;
+  reconnecting or resuming the room alone doesn't.
 - Messages still reach your handlers while it's stopped. The `state` check
   above drops them.
-- The room can take a few seconds to announce that a connection left, so the
-  timer usually stops the device first. `timeoutMs: 0` keeps every reason but
-  the timer.
+- A driver whose network dies is only missed after some seconds, so keep the
+  timer. `timeoutMs: 0` keeps every reason but the timer.
 - `close()` stops watching; a disconnect closes it too.
 
 ## Request and response
 
 `rpc` calls a method on another connection and waits for its answer, over the
-room's data channel. Both sides need `data.publish`.
+room's data link. Both sides need `data.publish`.
 
 ```ts
 // On the robot, the kiosk, the desktop host…
@@ -353,7 +359,7 @@ have no limit. Stream keys always have it.
 | `dh.room(id).participants.update(identity, { can })` | `rooms:write`, plus `rooms:connect` to add a capability | `RoomParticipant` |
 | `dh.room(id).participants.remove(identity)` | `rooms:write` | |
 | `dh.room(id).data.send(topic, payload, { to?, reliable? })` | `rooms:connect` | `{ sent }` |
-| `dh.room(id).estop(reason?)` / `.clearEstop()` | `rooms:write` or `controller:write` | `EstopState` / |
+| `dh.room(id).pause(reason?)` / `.resume()` | `rooms:write` or `controller:write` | `PauseState` / |
 | `dh.keys.get(keyId)` | `keys:read` | `StreamKey` |
 | `dh.keys.revoke(keyId)` | `keys:write` | `{ key, disconnected }` |
 | `dh.events.list({ roomId?, type?, before?, limit? })` | `rooms:read` | `{ events, next }` |
@@ -372,16 +378,18 @@ video and audio and sends data unless you pass `can`: add `"video.publish"` or
 stream key connects as its fixed identity (another one fails with
 `identity_fixed`), or as a made-up guest identity when it has none; it can't
 choose one (`identity_not_allowed`), so whoever holds a shared key can't pose
-as someone else. While a room is e-stopped, connections can't send data until
-the e-stop is cleared.
+as someone else. While a room is paused, connections can't send data until it's
+resumed. A connection that asks for data alone (`can: ["data.publish"]`) opens
+no WebRTC at all.
 
 `participants.update` changes what a live connection may do without it
 reconnecting: receiving, `audio.publish` (to mute someone) and `data.publish`
 turn on or off at once. `video.publish` stays as the connection was granted
-(`publish_fixed`), and only connections made through API v2 can change
+(`publish_fixed`), a connection that joined for data alone can't be given video
+or audio (`media_fixed`), and only connections made through API v2 can change
 (`not_updatable`). `remove` disconnects someone; revoke their key to keep them
 out. `data.send` sends from your server without joining: receivers get
-`from: null`, it's refused while the room is e-stopped (`estopped`), and `sent`
+`from: null`, it's refused while the room is paused (`room_paused`), and `sent`
 is false when the room isn't open.
 
 ### Your organisation
@@ -404,7 +412,7 @@ is false when the room isn't open.
 A key can't create or delete a key holding a scope it doesn't hold itself, and
 nothing a key creates outlives it: a key that expires caps the expiry of the
 API keys and stream keys it makes. An API key's `expiresIn` runs from a day to
-a year. `streams:write` grants `rooms:write`, except the e-stop and
+a year. `streams:write` grants `rooms:write`, except pausing and
 `participants.update`. An admin can do anything a key can, so managing members
 takes a key holding every scope; roles are `admin` and `member`, and owners are
 managed in the dashboard. An invitation is accepted at its `acceptUrl` within
@@ -423,21 +431,20 @@ returns `{ ok, status, error }`.
 | `audio.on("stream" \| "ended", handler)`, `audio.streams()` | Other connections' sound. Node: `for await (const frame of sound.frames({ sampleRate?, channels? }))`. Browser: `sound.attach()` returns an `<audio>` to add to the page. Needs `audio.receive`. |
 | `audio.blocked`, `audio.unblock()`, `audio.on("blocked", handler)` | Browser: whether the page may play sound yet; call `unblock()` from a click. |
 | `video.on("stream" \| "ended", handler)`, `video.streams()` | Other connections' video. Node: `for await (const frame of video.frames())` gives RGBA frames. Browser: `video.attach(element)`. Needs `video.receive`. |
-| `data.send(topic, payload, { reliable?, to? })` | `payload` is a string or bytes. Reliable messages arrive in order; lossy ones are faster and may drop. Needs `data.publish`; fails with `estopped` while the room is e-stopped. |
+| `data.send(topic, payload, { reliable?, to? })` | `payload` is a string or bytes, up to 15 KiB. Every message arrives, in order. With `reliable: false`, a link that falls behind keeps only the newest message on each topic: for stick positions and telemetry. Needs `data.publish`; fails with `room_paused` while the room is paused and `not_connected` while the link is down. |
+| `on("refused", handler)` | A message you sent wasn't carried: `{ topic, error }`, usually `rate_limited` (over 1,000 messages or 4 MiB a second). |
 | `data.on(topic \| "*", handler)` | `message.topic`, `.from`, `.bytes`, `.text()`, `.json()`. |
 | `rpc.handle(method, handler)`, `rpc.call(identity, method, payload?, { timeoutMs? })` | Request and response with another connection. |
 | `participants()`, `on("participant.joined" \| "participant.left" \| "participant.updated", handler)` | Who else is in the room, and what they may do. |
 | `can`, `on("capabilities", handler)` | What this connection may do now; follows `participants.update`. |
-| `estop`, `on("estop", handler)` | The room's e-stop while latched, `null` once cleared. |
-| `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. |
+| `paused`, `on("paused", handler)` | Since when and why the room is paused, `null` when it isn't. |
+| `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. A dropped link comes back by itself for up to a minute. `disconnected` says why: `client`, `superseded` (the same identity connected elsewhere), `removed`, `room_closed`, `server_shutdown` or `network`. |
 | `failsafe({ topics?, timeoutMs? })` | For devices: `state` (`"idle"`, `"active"` or `"stopped"`), `reason`, `on("stop", handler)`, `on("resume", handler)`, `close()`. See [Stop when commands stop](#stop-when-commands-stop). |
 | `disconnect()` | |
 
-In Node, a message sent in a newcomer's first moments (about 3 seconds, before
-the room has announced it) arrives with `from: null`. Everything is delivered;
-only the sender can be unknown that early. Messages your server sends with
-`dh.room(id).data.send` always arrive with `from: null`. Topics starting with
-`dh.` are the SDK's own.
+Messages your server sends with `dh.room(id).data.send` arrive with
+`from: null`; every other one names its sender. Topics starting with `dh.` are
+the SDK's own.
 
 ### Errors
 
@@ -461,9 +468,12 @@ API asks you to wait, `retryAfter` seconds. `DroidHubErrorCode` lists the codes:
 | `too_many_video_streams` | 409 | A room takes up to 8 video streams |
 | `too_many_hls_streams` | 409 | The organisation's HLS limit |
 | `hls_capacity` | 503 | HLS is full for everyone; try again after `retryAfter` |
-| `estopped` | 409 | The room is e-stopped |
+| `room_paused` | 409 | The room is paused |
+| `media_fixed` | 409 | The connection joined for data alone: it can't be given video or audio |
+| `pause_unconfirmed` | 503 | Pausing or resuming didn't reach every connection yet: call it again |
+| `sdk_outdated` | 426 | This version of the SDK can't send data any more: update it |
 | `api_key_in_browser`, `invalid_key` | 0 | The key, before any request |
-| `missing_dependency` | 0 | Connecting from Node with `@droidhub/sdk` alone: install `@droidhub/sdk-node` and import `DroidHub` from it |
+| `missing_dependency` | 0 | Video or audio from Node with `@droidhub/sdk` alone: install `@droidhub/sdk-node` and import `DroidHub` from it |
 | `connect_failed`, `capture_failed`, `network_error` | 0 | |
 | `rpc_timeout`, `rpc_unknown_method` | 0 | An RPC call nobody answered, or nobody handles |
 
@@ -484,7 +494,7 @@ npm test               # build, check the types, run the unit tests (no server n
 The other tests run against a real DroidHub, with an API key from a test
 organisation: they create and delete rooms, stream keys, API keys, webhooks
 and an invitation, change the organisation's settings and put them back, and
-latch and clear an e-stop. The key needs every scope.
+pause and resume it. The key needs every scope.
 
 ```sh
 export DROIDHUB_URL=https://platform.droidhub.cloud

@@ -1,3 +1,3 @@
-// Browsers: rooms are joined with livekit-client.
+// Browsers: video and audio go through livekit-client.
 import "./transports/livekit-browser.js";
 export * from "./index.js";

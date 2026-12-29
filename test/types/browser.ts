@@ -34,7 +34,7 @@ const [track] = (await navigator.mediaDevices.getUserMedia({ video: true })).get
 await talk.video.publish(track, { maxBitrateKbps: 2500 });
 
 conn.on("capabilities", (can) => setControlsEnabled(can.includes("data.publish")));
-conn.on("estop", (estop) => showBanner(estop ? `Stopped: ${estop.reason}` : null));
+conn.on("paused", (paused) => showBanner(paused ? `Paused: ${paused.reason}` : null));
 
 // An internal tool may opt in to an API key in the page.
 new DroidHub({ key: "dh_api_…", dangerouslyAllowBrowser: true });

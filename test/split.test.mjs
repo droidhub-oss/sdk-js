@@ -1,12 +1,15 @@
-// The two packages: @droidhub/sdk alone in Node manages rooms but can't join
-// one, and says which package can; @droidhub/sdk-node adds the transport to
+// The two packages: @droidhub/sdk alone in Node joins rooms for data, and says
+// which package adds video and audio; @droidhub/sdk-node registers them with
 // the same copy of @droidhub/sdk. Its own process: once @droidhub/sdk-node is
 // imported, the transport stays registered. Run with `npm test`.
 import { DroidHub, DroidHubError } from "../packages/sdk/dist/node.js";
-import { transportFor } from "@droidhub/sdk/internal";
-import { check, summary } from "./check.mjs";
+import { check, rejects, summary } from "./check.mjs";
+import { FakeRelay } from "./relay.mjs";
+
+globalThis.WebSocket = FakeRelay;
 
 const grant = {
+  data: { kind: "websocket", url: "wss://relay.test/v1/connect?room=room_1", token: "token" },
   transport: { kind: "livekit", url: "wss://media.test", token: "token" },
   room: { id: "room_1" },
   identity: "device",
@@ -14,27 +17,30 @@ const grant = {
   video: null,
   expiresAt: "2026-12-01T00:00:00Z",
 };
+let answer = grant;
 const dh = new DroidHub({
   key: "dh_api_test",
   baseUrl: "https://dh.test",
-  fetch: async () => new Response(JSON.stringify(grant), { status: 200, headers: { "Content-Type": "application/json" } }),
+  fetch: async () => new Response(JSON.stringify(answer), { status: 200, headers: { "Content-Type": "application/json" } }),
 });
 
-let error;
-try {
-  await dh.room("room_1").connect();
-} catch (err) {
-  error = err;
-}
+const error = await rejects(dh.room("room_1").connect());
 check(
-  "@droidhub/sdk alone in Node: connect() names @droidhub/sdk-node",
+  "@droidhub/sdk alone in Node: video and audio name @droidhub/sdk-node",
   error instanceof DroidHubError && error.code === "missing_dependency" && /@droidhub\/sdk-node/.test(error.message),
   error?.message
 );
-check("@droidhub/sdk alone in Node: no transport is registered", transportFor("livekit") === undefined);
+check("and nothing was connected", FakeRelay.all.length === 0);
+answer = { ...grant, transport: null };
+const conn = await dh.room("room_1").connect({ can: ["data.publish"] });
+await conn.data.send("hello", "world");
+check("@droidhub/sdk alone in Node: data needs nothing else", FakeRelay.last.messages[0]?.text === "world");
+await conn.disconnect();
 
 const node = await import("../packages/sdk-node/dist/index.js");
-check("@droidhub/sdk-node registers the Node transport", typeof transportFor("livekit") === "function");
+answer = grant;
+const unreachable = await rejects(dh.room("room_1").connect());
+check("@droidhub/sdk-node adds them", unreachable?.code === "connect_failed" && /video and audio/.test(unreachable.message), unreachable?.message);
 check("@droidhub/sdk-node re-exports the same client and error classes", node.DroidHub === DroidHub && node.DroidHubError === DroidHubError);
 
-summary();
+process.exit(summary() ? 1 : 0);

@@ -10,7 +10,7 @@ first would change the bytes the signature covers.
 
 ## Run
 
-You need Node 20 or later.
+You need Node 22 or later.
 
 ```sh
 # Once, from the repository root: installs and builds the SDK

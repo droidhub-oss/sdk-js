@@ -1,9 +1,9 @@
+import type { DroidHubError } from "./errors.js";
 import type {
   AudioQuality,
   Capability,
-  ConnectionGrant,
-  EstopState,
   GrantMedia,
+  PauseState,
   VideoCodec,
   VideoPriority,
   VideoResolution,
@@ -22,11 +22,7 @@ export interface Participant {
 /** A data message received in a room. */
 export interface DataMessage {
   topic: string;
-  /**
-   * Sender's identity. Null when a server sent it through the API
-   * (`room.data.send`), or when it can't be told: in Node, for what a
-   * newcomer sends in its first moments, before the room has announced it.
-   */
+  /** Sender's identity. Null when a server sent it through the API (`room.data.send`). */
   from: string | null;
   bytes: Uint8Array;
   text(): string;
@@ -35,8 +31,9 @@ export interface DataMessage {
 
 export interface SendOptions {
   /**
-   * Reliable messages arrive in order and are retried; lossy ones are
-   * faster and may drop, which suits a stream of positions. Default: true.
+   * False for what the next message replaces (a stream of positions): while
+   * a link is slow, only the newest on each topic is kept. Default: true,
+   * every message arrives, in order.
    */
   reliable?: boolean;
   /** Only these identities receive it. Default: everyone in the room. */
@@ -195,10 +192,10 @@ type Off = () => void;
 
 /**
  * Why a device should stop: no input for `timeoutMs`, the connection that was
- * sending it left, the room's e-stop, or this connection's link dropping or
- * ending.
+ * sending it left, the room being paused, or this connection's link dropping
+ * or ending.
  */
-export type FailsafeReason = "timeout" | "sender_left" | "estop" | "reconnecting" | "disconnected";
+export type FailsafeReason = "timeout" | "sender_left" | "paused" | "reconnecting" | "disconnected";
 
 /** "idle" until the first input, "active" while input arrives, "stopped" from a stop until input comes back. */
 export type FailsafeState = "idle" | "active" | "stopped";
@@ -221,11 +218,12 @@ export interface Failsafe {
   readonly reason: FailsafeReason | null;
   /**
    * Stop the actuators. Fires once per stop: on silence or the sender leaving
-   * while active, and on the e-stop or the link dropping at any time. If the
-   * room is already e-stopped when the failsafe is made, it fires right away.
+   * while active, and on the room being paused or the link dropping at any
+   * time. If the room is already paused when the failsafe is made, it fires
+   * right away.
    */
   on(event: "stop", handler: (reason: FailsafeReason) => void): Off;
-  /** Input arrived again after a stop, with the link up and no e-stop. */
+  /** Input arrived again after a stop, with the link up and the room not paused. */
   on(event: "resume", handler: () => void): Off;
   /** Stop watching. A disconnect closes it too. */
   close(): void;
@@ -241,8 +239,8 @@ export interface RoomConnection {
    */
   readonly can: readonly Capability[];
   readonly state: ConnectionState;
-  /** The room's e-stop while it's latched: nobody can send data until it's cleared. */
-  readonly estop: EstopState | null;
+  /** Set while the room is paused: nobody can send data until it's resumed. */
+  readonly paused: PauseState | null;
   /**
    * How the room asks connections to publish, from its settings. publish()
    * applies it; per-call options override it. Null with servers that don't
@@ -285,14 +283,14 @@ export interface RoomConnection {
   };
 
   readonly data: {
-    /** Send on a topic. Needs data.publish, and fails while the room is e-stopped. */
+    /** Send on a topic. Needs data.publish. Fails with room_paused while the room is paused, and not_connected while the link is down. */
     send(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<void>;
     /** Receive one topic, or every topic with "*". */
     on(topic: string, handler: (message: DataMessage) => void): Off;
   };
 
   /**
-   * Request and response over the room's data channel: call a method on
+   * Request and response over the room's data link: call a method on
    * another connection and await its answer. Both sides need data.publish.
    * Payloads are JSON.
    */
@@ -305,8 +303,8 @@ export interface RoomConnection {
 
   /**
    * For devices: say when to stop moving. Data on `topics` is input; the
-   * failsafe stops after `timeoutMs` without any, when its sender leaves, on
-   * the e-stop and when the link drops. Messages still reach your handlers:
+   * failsafe stops after `timeoutMs` without any, when its sender leaves,
+   * when the room is paused and when the link drops. Messages still reach your handlers:
    * check `state === "active"` to ignore input while stopped.
    */
   failsafe(options?: FailsafeOptions): Failsafe;
@@ -317,25 +315,25 @@ export interface RoomConnection {
   ): Off;
   /** This connection's `can` changed. */
   on(event: "capabilities", handler: (can: readonly Capability[]) => void): Off;
-  /** The e-stop was latched (a state) or cleared (null). */
-  on(event: "estop", handler: (estop: EstopState | null) => void): Off;
+  /** The room was paused (since when, and why) or resumed (null). */
+  on(event: "paused", handler: (paused: PauseState | null) => void): Off;
+  /**
+   * A message you sent wasn't carried: `error.code` is `rate_limited`, or what
+   * send() would say, when that changed while the message was on its way.
+   */
+  on(event: "refused", handler: (refusal: { topic: string; error: DroidHubError }) => void): Off;
   /** The link dropped and is being restored, or was. */
   on(event: "reconnecting" | "reconnected", handler: () => void): Off;
-  on(event: "disconnected", handler: (reason: string) => void): Off;
+  /** The connection is over. Join again for a new one, unless it was `superseded` or `removed`. */
+  on(event: "disconnected", handler: (reason: DisconnectReason) => void): Off;
 
   disconnect(): Promise<void>;
 }
 
-/** Turns a grant into a live connection. One per transport kind (LiveKit today). */
-export type TransportAdapter = (grant: ConnectionGrant) => Promise<RoomConnection>;
-
-const adapters = new Map<string, TransportAdapter>();
-
-/** Called by each runtime's entry point (node, browser). */
-export function registerTransport(kind: string, adapter: TransportAdapter): void {
-  adapters.set(kind, adapter);
-}
-
-export function transportFor(kind: string): TransportAdapter | undefined {
-  return adapters.get(kind);
-}
+/**
+ * Why a connection ended: this side left (`client`), the same identity
+ * connected again elsewhere (`superseded`), the API removed it or its key was
+ * revoked (`removed`), the room is gone (`room_closed`), or the link was lost
+ * for good (`network`, `server_shutdown`).
+ */
+export type DisconnectReason = "client" | "superseded" | "removed" | "room_closed" | "server_shutdown" | "network";

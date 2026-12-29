@@ -31,7 +31,7 @@ window.runViewer = async (baseUrl, key, roomId) => {
   };
   for (const sound of conn.audio.streams()) hear(sound);
   conn.audio.on("stream", hear);
-  conn.on("estop", (estop) => log("ESTOP", estop ? estop.reason : "cleared"));
+  conn.on("paused", (paused) => log("PAUSED", paused ? paused.reason : "resumed"));
   conn.on("capabilities", (can) => log("CAN", can.join(",")));
   conn.rpc.handle("ping", (payload, { from }) => ({ pong: payload, from }));
   log("VIEWER", conn.identity, conn.can.join(","));

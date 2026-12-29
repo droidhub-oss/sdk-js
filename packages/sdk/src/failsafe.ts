@@ -1,14 +1,14 @@
 import type { ConnectionState, DataMessage, Failsafe, FailsafeOptions, FailsafeReason, FailsafeState, Participant } from "./connection.js";
 import { DroidHubError } from "./errors.js";
 import { Hub } from "./hub.js";
-import type { EstopState } from "./types.js";
+import type { PauseState } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 500;
 
-/** What a failsafe watches: the connection's link, its e-stop, its events and its incoming data. */
+/** What a failsafe watches: the connection's link, the room's pause, its events and its incoming data. */
 export interface FailsafeSource {
   readonly state: ConnectionState;
-  readonly estop: EstopState | null;
+  readonly paused: PauseState | null;
   readonly events: Hub<unknown>;
   /** Sees every data message (RPC aside) before the app's handlers do. */
   watchInput(handler: (message: DataMessage) => void): () => void;
@@ -17,8 +17,8 @@ export interface FailsafeSource {
 /**
  * Says when a device should stop moving. Input (data on the watched topics)
  * makes it active; it stops once per stop, for the first of: no input for
- * timeoutMs, the sender leaving, the e-stop, the link dropping. Input that
- * arrives while connected and not e-stopped makes it active again.
+ * timeoutMs, the sender leaving, the room being paused, the link dropping.
+ * Input that arrives while connected and not paused makes it active again.
  */
 export class DeviceFailsafe implements Failsafe {
   state: FailsafeState = "idle";
@@ -51,8 +51,8 @@ export class DeviceFailsafe implements Failsafe {
       source.watchInput((message) => {
         if (!this.topics || this.topics.has(message.topic)) this.input(message.from);
       }),
-      source.events.on("estop", (estop) => {
-        if (estop) this.stop("estop");
+      source.events.on("paused", (paused) => {
+        if (paused) this.stop("paused");
       }),
       source.events.on("reconnecting", () => this.stop("reconnecting")),
       source.events.on("disconnected", () => {
@@ -66,7 +66,7 @@ export class DeviceFailsafe implements Failsafe {
 
     // Already unsafe: start stopped, and say so once the caller has had a chance to listen.
     const initial: FailsafeReason | null =
-      source.state === "disconnected" ? "disconnected" : source.state === "reconnecting" ? "reconnecting" : source.estop ? "estop" : null;
+      source.state === "disconnected" ? "disconnected" : source.state === "reconnecting" ? "reconnecting" : source.paused ? "paused" : null;
     if (initial) {
       this.state = "stopped";
       this.reason = initial;
@@ -92,8 +92,8 @@ export class DeviceFailsafe implements Failsafe {
 
   private input(from: string | null): void {
     if (this.closed) return;
-    // Nothing moves while the link is down or the room is e-stopped, whatever arrives.
-    if (this.source.state !== "connected" || this.source.estop) return;
+    // Nothing moves while the link is down or the room is paused, whatever arrives.
+    if (this.source.state !== "connected" || this.source.paused) return;
     this.sender = from;
     clearTimeout(this.timer);
     if (this.timeoutMs > 0) this.timer = setTimeout(() => this.stop("timeout"), this.timeoutMs);
@@ -106,7 +106,7 @@ export class DeviceFailsafe implements Failsafe {
 
   private stop(reason: FailsafeReason): void {
     if (this.closed || this.state === "stopped") return;
-    // Silence and a sender leaving only matter once input has started; the e-stop and the link always do.
+    // Silence and a sender leaving only matter once input has started; the pause and the link always do.
     if ((reason === "timeout" || reason === "sender_left") && this.state !== "active") return;
     clearTimeout(this.timer);
     this.timer = undefined;

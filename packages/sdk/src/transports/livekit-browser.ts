@@ -1,38 +1,27 @@
 import type * as LiveKit from "livekit-client";
-import {
-  registerTransport,
-  type AudioFormat,
-  type AudioPublishOptions,
-  type ConnectionState,
-  type Failsafe,
-  type FailsafeOptions,
-  type FrameSource,
-  type LocalAudio,
-  type LocalVideo,
-  type MediaElementLike,
-  type MediaTrackLike,
-  type Participant,
-  type RemoteAudio,
-  type RemoteVideo,
-  type RoomConnection,
-  type VideoFrame,
-  type VideoPublishOptions,
+import type {
+  AudioFormat,
+  AudioPublishOptions,
+  FrameSource,
+  LocalAudio,
+  LocalVideo,
+  MediaElementLike,
+  MediaTrackLike,
+  RemoteAudio,
+  RemoteVideo,
+  RoomConnection,
+  VideoFrame,
+  VideoPublishOptions,
 } from "../connection.js";
 import { DroidHubError } from "../errors.js";
 import { audioPlan, videoPlan, type AudioPlan, type VideoPlan } from "../media.js";
-import type { Capability, ConnectionGrant, EstopState, GrantMedia } from "../types.js";
-import {
-  ConnectionCore,
-  dataMessage,
-  participantFrom,
-  requireCapability,
-  type MediaPermission,
-} from "./shared.js";
+import { registerTransport, type MediaGrant, type MediaSession } from "../room.js";
+import { mediaEndReason, permits, requireCapability, videoNameFrom, type ConnectionCore, type MediaPermission } from "./shared.js";
 
 /**
- * LiveKit (WebRTC) in the browser, through livekit-client (a dependency of
- * this package). Loaded only when a connection is made, so bundlers split it
- * out of an app that never connects.
+ * Video and audio over LiveKit (WebRTC) in the browser, through
+ * livekit-client (a dependency of this package). Loaded only when a
+ * connection has media, so bundlers split it out of an app that never does.
  */
 
 type LK = typeof LiveKit;
@@ -48,34 +37,31 @@ async function loadLiveKit(): Promise<LK> {
   }
 }
 
-registerTransport("livekit", async (grant) => connectBrowser(await loadLiveKit(), grant));
+registerTransport("livekit", async (grant, core) => joinMedia(await loadLiveKit(), grant, core));
 
-/** Join a room with this livekit-client module (the tests hand in a stand-in). */
-export async function connectBrowser(lk: LK, grant: ConnectionGrant): Promise<RoomConnection> {
+/** Join a room's media with this livekit-client module (the tests hand in a stand-in). */
+export async function joinMedia(lk: LK, grant: MediaGrant, core: ConnectionCore): Promise<MediaSession> {
   // Small video elements pull small video. Tracks the app hands in stay the
   // app's: unpublishing (ours or the server's) never stops them.
   const room = new lk.Room({ adaptiveStream: true, stopLocalTrackOnUnpublish: false });
   // Listen before joining: tracks already in the room are subscribed while
   // connect() runs, and their events would be missed otherwise.
-  const connection = new BrowserConnection(lk, room, grant);
+  const session = new BrowserMedia(lk, room, grant, core);
   try {
-    // The connection subscribes to each kind it may receive (subscriptions()),
+    // The session subscribes to each kind it may receive (subscriptions()),
     // and follows its capabilities when they change.
     await room.connect(grant.transport.url, grant.transport.token, { autoSubscribe: false });
   } catch (err) {
-    throw new DroidHubError("connect_failed", `Couldn't join the room: ${String(err)}`);
+    throw new DroidHubError("connect_failed", `Couldn't join the room's video and audio: ${String(err)}`);
   }
-  connection.joined();
-  return connection;
+  session.joined();
+  return session;
 }
 
-class BrowserConnection implements RoomConnection {
+class BrowserMedia implements MediaSession {
   readonly video: RoomConnection["video"];
   readonly audio: RoomConnection["audio"];
-  readonly data: RoomConnection["data"];
-  readonly rpc: RoomConnection["rpc"];
 
-  private readonly core: ConnectionCore;
   private readonly remote = new Map<string, RemoteVideo>();
   private readonly sounds = new Map<string, RemoteAudio>();
   /** Tracks the SDK captured itself ("camera", "screen", "microphone"), by publication: it stops them. */
@@ -84,39 +70,17 @@ class BrowserConnection implements RoomConnection {
   constructor(
     lk: LK,
     private readonly room: LiveKit.Room,
-    grant: ConnectionGrant
+    grant: MediaGrant,
+    private readonly core: ConnectionCore
   ) {
-    const core = (this.core = new ConnectionCore(grant, (topic, bytes, options) =>
-      // livekit-client wants bytes backed by a plain ArrayBuffer.
-      room.localParticipant.publishData(new Uint8Array(bytes), {
-        reliable: options?.reliable ?? true,
-        topic,
-        destinationIdentities: options?.to,
-      })
-    ));
     const E = lk.RoomEvent;
 
-    room.on(E.ParticipantConnected, (p) => core.events.emit("participant.joined", this.toParticipant(p)));
-    room.on(E.ParticipantDisconnected, (p) => core.events.emit("participant.left", this.toParticipant(p)));
-    // The handler's first argument is the old metadata here; read the new one off the participant.
-    room.on(E.ParticipantMetadataChanged, (_previous, p) => {
-      if (p.identity === core.identity) core.ownGrant(p.metadata, permissionOf(p));
-      else core.events.emit("participant.updated", participantFrom(p.identity, p.name, p.metadata));
-    });
-    // livekit-client applies a new grant's metadata before its permissions, and
-    // won't publish until they arrive: capabilities wait for both.
     room.on(E.ParticipantPermissionsChanged, (_previous, p) => {
-      if (p.identity === core.identity) core.ownGrant(p.metadata, permissionOf(p));
+      if (p.identity === core.identity) this.permission();
     });
-    room.on(E.RoomMetadataChanged, (metadata) => core.roomMetadata(metadata));
-    room.on(E.Reconnecting, () => core.link("reconnecting"));
-    room.on(E.Reconnected, () => core.link("connected"));
-    room.on(E.Disconnected, (reason) => core.link("disconnected", String(reason ?? "")));
-    // A newcomer's first messages can arrive before it's announced to the
-    // room; livekit-client still passes the sender's identity.
-    room.on(E.DataReceived, (payload, participant, _kind, topic, _encryption, senderIdentity) => {
-      core.receive(dataMessage(topic ?? "", participant?.identity ?? (senderIdentity || null), payload));
-    });
+    room.on(E.Reconnecting, () => core.linkState("media", "reconnecting"));
+    room.on(E.Reconnected, () => core.linkState("media", "connected"));
+    room.on(E.Disconnected, (reason) => core.end(mediaEndReason(reason)));
     room.on(E.TrackPublished, (publication) => {
       if (this.wants(publication.kind)) publication.setSubscribed(true);
     });
@@ -163,34 +127,12 @@ class BrowserConnection implements RoomConnection {
       on: (event: string, handler: (value: never) => void) =>
         core.audios.on(event, handler as (value: RemoteAudio | boolean) => void),
     };
-    this.data = {
-      send: (topic, payload, options) => core.send(topic, payload, options),
-      on: (topic, handler) => core.messages.on(topic, handler),
-    };
-    this.rpc = core.rpc;
   }
 
-  get roomId(): string {
-    return this.core.roomId;
-  }
-  get identity(): string {
-    return this.core.identity;
-  }
-  get can(): readonly Capability[] {
-    return this.core.can;
-  }
-  get state(): ConnectionState {
-    return this.core.state;
-  }
-  get estop(): EstopState | null {
-    return this.core.estop;
-  }
-  get media(): GrantMedia | null {
-    return this.core.media;
-  }
-
-  participants(): Participant[] {
-    return [...this.room.remoteParticipants.values()].map((p) => this.toParticipant(p));
+  /** What the media server lets this connection do changed. */
+  private permission(): void {
+    const permission = permissionOf(this.room.localParticipant);
+    if (permission) this.core.mediaAllows((capability) => permits(permission, capability));
   }
 
   /** Whether this connection takes a track of this kind. */
@@ -210,10 +152,9 @@ class BrowserConnection implements RoomConnection {
     }
   }
 
-  /** The join finished: take in the room's state, subscribe, and pick up anything already subscribed. */
+  /** The join finished: subscribe, and pick up anything already subscribed. */
   joined(): void {
-    this.core.roomMetadata(this.room.metadata, true);
-    this.core.ownGrant(this.room.localParticipant.metadata, permissionOf(this.room.localParticipant));
+    this.permission();
     this.subscriptions();
     for (const participant of this.room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
@@ -250,27 +191,14 @@ class BrowserConnection implements RoomConnection {
     participant: LiveKit.RemoteParticipant
   ): void {
     if (this.remote.has(publication.trackSid)) return;
-    const owner = this.toParticipant(participant);
-    const video = this.remoteVideo(track, owner.identity, owner.video ?? publication.trackName ?? "main");
+    const name = videoNameFrom(participant.metadata) ?? publication.trackName ?? "main";
+    const video = this.remoteVideo(track, participant.identity, name);
     this.remote.set(publication.trackSid, video);
     this.core.videos.emit("stream", video);
   }
 
-  failsafe(options?: FailsafeOptions): Failsafe {
-    return this.core.failsafe(options);
-  }
-
-  on(event: string, handler: (value: never) => void): () => void {
-    return this.core.events.on(event, handler as (value: unknown) => void);
-  }
-
   async disconnect(): Promise<void> {
     await this.room.disconnect();
-    this.core.link("disconnected", "client");
-  }
-
-  private toParticipant(p: LiveKit.RemoteParticipant): Participant {
-    return participantFrom(p.identity, p.name, p.metadata);
   }
 
   private async publishAudio(
@@ -278,7 +206,7 @@ class BrowserConnection implements RoomConnection {
     input: AudioFormat | MediaTrackLike | "microphone",
     options?: AudioPublishOptions
   ): Promise<LocalAudio> {
-    requireCapability(this.can, "audio.publish");
+    requireCapability(this.core.can, "audio.publish");
     const plan = audioPlan(this.core.media?.audio, options);
     // "microphone" asks the user for a track, which this audio then owns.
     const owned = input === "microphone" ? await captureTrack("microphone", audioConstraints(plan)) : null;
@@ -326,7 +254,7 @@ class BrowserConnection implements RoomConnection {
     name: string,
     options?: VideoPublishOptions
   ): Promise<LocalVideo> {
-    requireCapability(this.can, "video.publish");
+    requireCapability(this.core.can, "video.publish");
     const plan = videoPlan(this.core.media?.video, options);
     // "camera" and "screen" ask the user for a track, which this video then owns.
     const owned =

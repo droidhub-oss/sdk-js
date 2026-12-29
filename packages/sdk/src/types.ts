@@ -20,14 +20,14 @@ export interface Room {
   /** The main video stream's HLS playlist. */
   hlsPlaybackUrl: string | null;
   videoStreams: VideoStreamInfo[];
-  /** Latched: nobody in the room can send data until it's cleared. */
-  estop: EstopState | null;
+  /** Set while the room is paused: nobody in it can send data until it's resumed. */
+  paused: PauseState | null;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
 
-/** A latched e-stop. */
-export interface EstopState {
+/** Since when a room is paused, and why. */
+export interface PauseState {
   at: Timestamp;
   reason: string | null;
 }
@@ -232,6 +232,10 @@ export interface WebhookEventMap {
   "stream.hls_ready": { streamId: string; hlsPlaybackUrl: string };
   /** The room closed. `hlsPlaybackUrl` is the recording, if HLS was on. */
   "stream.ended": { streamId: string; hlsPlaybackUrl: string | null };
+  /** The room was paused: nobody in it can send data. */
+  "stream.paused": { streamId: string; reason: string | null; by: "api" | "dashboard" };
+  "stream.resumed": { streamId: string };
+  /** API v1's e-stop. */
   "stream.estopped": { streamId: string; reason: string | null; by: "api" | "dashboard" };
   "stream.estop_cleared": { streamId: string };
   "camera.connected": { streamId: string; camera: string; identity: string };
@@ -292,9 +296,12 @@ export type DroidHubWebhookEvent = {
   [K in WebhookEventType]: WebhookEvent<WebhookEventMap[K], K>;
 }[WebhookEventType];
 
-/** What it takes to join a room: the transport to use and its credentials. */
+/** What it takes to join a room: where to connect, and the credentials. */
 export interface ConnectionGrant {
-  transport: { kind: string; url: string; token: string };
+  /** The WebSocket for messages, RPC, who's there and permissions. Null from a server that has none: this SDK can't join it. */
+  data: { kind: string; url: string; token: string } | null;
+  /** What carries video and audio. Null when `can` has neither. */
+  transport: { kind: string; url: string; token: string } | null;
   room: { id: string };
   identity: string;
   can: Capability[];

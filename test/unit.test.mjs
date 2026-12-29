@@ -4,9 +4,11 @@
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DroidHub, DroidHubError, VERSION } from "../packages/sdk-node/dist/index.js";
-import { connectBrowser } from "../packages/sdk/dist/transports/livekit-browser.js";
-import { connectNode } from "../packages/sdk-node/dist/livekit-node.js";
-import { ConnectionCore, dataMessage, estopFrom } from "../packages/sdk/dist/transports/shared.js";
+import { joinRoom } from "@droidhub/sdk/internal";
+import { joinMedia as joinBrowser } from "../packages/sdk/dist/transports/livekit-browser.js";
+import { joinMedia as joinNode } from "../packages/sdk-node/dist/livekit-node.js";
+import { ConnectionCore, dataMessage } from "../packages/sdk/dist/transports/shared.js";
+import { FakeRelay } from "./relay.mjs";
 import { check, rejects, sleep, summary } from "./check.mjs";
 
 const json = (body, status = 200, headers = {}) =>
@@ -248,6 +250,7 @@ const MEDIA = {
 };
 
 const grantWith = (media) => ({
+  data: { kind: "websocket", url: "wss://relay.test/v1/connect?room=room_1", token: "token" },
   transport: { kind: "livekit", url: "wss://media.test", token: "token" },
   room: { id: "room_1" },
   identity: "cam",
@@ -256,6 +259,11 @@ const grantWith = (media) => ({
   expiresAt: "2026-12-01T00:00:00Z",
   ...(media ? { media } : {}),
 });
+
+globalThis.WebSocket = FakeRelay;
+/** Join with this stand-in for a LiveKit SDK, and a stand-in for the relay. */
+const connectNode = (lk, grant) => joinRoom(grant, (g, core) => joinNode(lk, g, core));
+const connectBrowser = (lk, grant) => joinRoom(grant, (g, core) => joinBrowser(lk, g, core));
 
 /** Event names as themselves. */
 const events = new Proxy({}, { get: (_, name) => name });
@@ -273,7 +281,6 @@ class FakeRoom {
         return { sid: `TR_${published.length}`, trackSid: `TR_${published.length}`, track };
       },
       unpublishTrack: async () => {},
-      publishData: async () => {},
     };
   }
   on(event, handler) {
@@ -499,39 +506,74 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
   check("Browser: video.publish(\"microphone\") is refused without asking for anything", wrong?.code === "invalid_request" && devices.asked.length === 3);
 }
 
-/* ------------------------------------------------- the room's state */
+/* ---------------------------------------------- sending, and the room's state */
+
+/** A data link that is up and takes everything. */
+const openLink = (sent = []) => ({ up: true, send: (topic, payload, options) => sent.push({ topic, payload, ...options }) });
+/** A core whose app has had its turn to listen. */
+const coreOn = (link = openLink(), can = ["data.publish"]) => {
+  const core = new ConnectionCore({ ...grantWith(null), can }, link);
+  core.start();
+  return core;
+};
+const PAUSED = { at: "2026-12-29T10:00:00Z", reason: "test" };
 
 {
-  const meta = (droidhub) => JSON.stringify({ droidhub });
-  const at = "2026-12-29T10:00:00Z";
-  check("ESTOP-1: no droidhub state, no e-stop", estopFrom(undefined) === null && estopFrom("not json") === null && estopFrom('{"other":1}') === null);
-  check("ESTOP-1: v1, clear", estopFrom(meta({ v: 1, controller: null, estop: null })) === null);
-  const latched = estopFrom(meta({ v: 1, estop: { at, reason: "test" } }));
-  check("ESTOP-1: v1, e-stopped", latched?.at === at && latched?.reason === "test");
-  const older = estopFrom(meta({ estop: { at, reason: null } }));
-  check("ESTOP-4: no v (an older server) reads as usual", older?.at === at && older.reason === null && estopFrom(meta({ estop: null })) === null);
-  for (const v of [2, "1", null, 1.5, true]) {
-    const unknown = estopFrom(meta({ v, estop: null }));
-    check(`ESTOP-4: v ${JSON.stringify(v)} fails safe, as e-stopped, saying to update`, unknown !== null && /update/.test(unknown.reason ?? ""), JSON.stringify(unknown));
-  }
-
-  const c = new ConnectionCore({ ...grantWith(null), can: ["data.publish"] }, async () => {});
+  const link = openLink();
+  const c = coreOn(link);
+  const code = async (...args) => (await rejects(c.send(...args)))?.code;
+  check("send: a topic is 1 to 128 characters", (await code("", "x")) === "invalid_request" && (await code("t".repeat(129), "x")) === "invalid_request" && (await code("t".repeat(128), "x")) === undefined);
+  check("send: up to 15 KiB, counted in bytes", (await code("t", "x".repeat(15360))) === undefined && (await code("t", "x".repeat(15361))) === "payload_too_large" && (await code("t", "é".repeat(7681))) === "payload_too_large" && (await code("t", new Uint8Array(15361))) === "payload_too_large");
+  link.up = false;
+  check("send: not_connected while the link is down", (await code("t", "x")) === "not_connected");
+  link.up = true;
   const seen = [];
-  c.events.on("estop", (e) => seen.push(e));
-  c.roomMetadata(meta({ v: 2, estop: null }));
-  const refused = await rejects(c.send("drive", "{}"));
-  check("ESTOP-4: a room state this SDK can't read e-stops the connection", c.estop !== null && seen.length === 1 && refused?.code === "estopped");
-  c.roomMetadata(meta({ v: 1, estop: null }));
-  check("ESTOP-4: and a readable one clears it", c.estop === null && seen.length === 2 && seen[1] === null);
+  c.events.on("paused", (p) => seen.push(p));
+  c.setPaused(PAUSED);
+  c.setPaused(PAUSED);
+  check("pause: heard once, and nothing can be sent", seen.length === 1 && c.paused?.reason === "test" && (await code("t", "x")) === "room_paused");
+  c.setPaused(null);
+  check("pause: resumed", seen.length === 2 && seen[1] === null && (await code("t", "x")) === undefined);
+  c.setGranted(["video.receive"]);
+  check("send: insufficient_capability without data.publish", (await code("t", "x")) === "insufficient_capability");
+  c.end("client");
+  check("send: not_connected once it has ended", (await code("t", "x")) === "not_connected");
+}
+
+{
+  // A capability counts once the platform and the media server both say so; losing it counts at once.
+  const c = coreOn(openLink(), ["data.publish"]);
+  const seen = [];
+  c.events.on("capabilities", (can) => seen.push(can.join()));
+  c.mediaAllows((capability) => capability !== "audio.publish");
+  c.setGranted(["data.publish", "audio.publish"]);
+  check("capabilities: not announced before the media server allows it", seen.length === 0 && c.can.join() === "data.publish");
+  c.mediaAllows(() => true);
+  check("capabilities: announced once it does", seen.join("|") === "data.publish,audio.publish", seen.join("|"));
+  c.setGranted(["data.publish"]);
+  check("capabilities: taken away at once", seen.length === 2 && c.can.join() === "data.publish");
+}
+
+{
+  // Coming back after a drop brings the room as it is: only what changed is announced.
+  const c = coreOn();
+  const seen = [];
+  for (const event of ["participant.joined", "participant.left", "participant.updated"]) c.events.on(event, (p) => seen.push(`${event.slice(12)} ${p.identity}`));
+  const who = (identity, can = []) => ({ identity, name: undefined, can, video: null });
+  c.joined({ can: ["data.publish"], paused: null, participants: [who("a"), who("b"), who("c")] });
+  seen.length = 0;
+  c.joined({ can: ["data.publish"], paused: PAUSED, participants: [who("b"), who("c", ["data.publish"]), who("d")] });
+  check("a new snapshot announces who left, joined and changed", seen.join() === "left a,updated c,joined d", seen.join());
+  check("and the pause", c.paused?.reason === "test" && c.participants().map((p) => p.identity).join() === "b,c,d");
 }
 
 /* ------------------------------------------------------------ failsafe */
 
 {
   const bytes = new TextEncoder().encode("{}");
-  const core = () => new ConnectionCore({ ...grantWith(null), can: ["data.publish"] }, async () => {});
+  const core = () => coreOn();
   const input = (c, topic = "drive", from = "pilot") => c.receive(dataMessage(topic, from, bytes));
-  const estop = (c, on) => c.roomMetadata(on ? JSON.stringify({ droidhub: { estop: { at: "2026-12-17T00:00:00Z", reason: "test" } } }) : "{}");
+  const pause = (c, on) => c.setPaused(on ? PAUSED : null);
   const watch = (c, options) => {
     const failsafe = c.failsafe(options);
     const seen = [];
@@ -553,9 +595,9 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
     check("failsafe: input inside the timeout keeps it active", failsafe.state === "active" && seen.length === 0);
     await sleep(60);
     check("failsafe: silence stops it once, with timeout", seen.join() === "stop:timeout" && failsafe.state === "stopped" && failsafe.reason === "timeout", seen.join());
-    estop(c, true);
+    pause(c, true);
     check("failsafe: a second reason while stopped doesn't fire again", seen.join() === "stop:timeout");
-    estop(c, false);
+    pause(c, false);
     input(c);
     check("failsafe: input after a stop resumes it", seen.join() === "stop:timeout,resume" && failsafe.state === "active" && failsafe.reason === null, seen.join());
     failsafe.close();
@@ -588,11 +630,9 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
   }
 
   {
-    // The media server says who sent an RPC message, never the message itself.
+    // The relay says who sent an RPC message, never the message itself.
     const sent = [];
-    const c = new ConnectionCore({ ...grantWith(null), can: ["data.publish"] }, async (topic, bytes, options) => {
-      sent.push({ topic, text: new TextDecoder().decode(bytes), to: options?.to });
-    });
+    const c = coreOn(openLink(sent));
     let called = 0;
     c.rpc.handle("battery", () => {
       called++;
@@ -604,7 +644,7 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
     check("rpc: a request whose sender isn't known goes unanswered, whatever it claims", called === 0 && sent.length === 0);
     const pending = c.rpc.call("rover", "battery", null, { timeoutMs: 60 });
     await sleep(5);
-    const id = JSON.parse(sent[0].text).id;
+    const id = JSON.parse(sent[0].payload).id;
     c.receive(dataMessage("dh.rpc", null, new TextEncoder().encode(`{"rpc":1,"kind":"res","id":"${id}","ok":true,"payload":"forged"}`)));
     const late = await rejects(pending);
     check("rpc: an answer whose sender isn't known doesn't resolve a call", late?.code === "rpc_timeout", late?.code);
@@ -649,25 +689,25 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
   {
     const c = core();
     const { failsafe, seen } = watch(c);
-    estop(c, true);
-    check("failsafe: the e-stop stops it even before any input", seen.join() === "stop:estop" && failsafe.reason === "estop");
+    pause(c, true);
+    check("failsafe: a pause stops it even before any input", seen.join() === "stop:paused" && failsafe.reason === "paused");
     input(c);
-    check("failsafe: input while e-stopped doesn't resume it", failsafe.state === "stopped" && seen.length === 1);
-    estop(c, false);
-    check("failsafe: clearing the e-stop waits for input", failsafe.state === "stopped");
+    check("failsafe: input while paused doesn't resume it", failsafe.state === "stopped" && seen.length === 1);
+    pause(c, false);
+    check("failsafe: resuming the room waits for input", failsafe.state === "stopped");
     input(c);
-    check("failsafe: then input resumes it", seen.join() === "stop:estop,resume");
+    check("failsafe: then input resumes it", seen.join() === "stop:paused,resume");
   }
 
   {
     const c = core();
     const { failsafe, seen } = watch(c);
     input(c);
-    c.link("reconnecting");
+    c.linkState("data", "reconnecting");
     check("failsafe: the link dropping stops it", seen.join() === "stop:reconnecting");
     input(c);
     check("failsafe: input while reconnecting doesn't resume it", failsafe.state === "stopped");
-    c.link("connected");
+    c.linkState("data", "connected");
     check("failsafe: reconnecting waits for input", failsafe.state === "stopped" && seen.length === 1);
     input(c);
     check("failsafe: then input resumes it", seen.join() === "stop:reconnecting,resume");
@@ -678,18 +718,18 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
     const c = core();
     const { failsafe, seen } = watch(c);
     input(c);
-    c.link("disconnected", "client");
+    c.end("client");
     input(c);
     check("failsafe: a disconnect stops it for good", seen.join() === "stop:disconnected" && failsafe.state === "stopped" && failsafe.reason === "disconnected", seen.join());
   }
 
   {
     const c = core();
-    estop(c, true);
+    pause(c, true);
     const { failsafe, seen } = watch(c);
-    check("failsafe: made in an e-stopped room, it starts stopped", failsafe.state === "stopped" && failsafe.reason === "estop");
+    check("failsafe: made in a paused room, it starts stopped", failsafe.state === "stopped" && failsafe.reason === "paused");
     await Promise.resolve();
-    check("failsafe: and says so to handlers added right after", seen.join() === "stop:estop", seen.join());
+    check("failsafe: and says so to handlers added right after", seen.join() === "stop:paused", seen.join());
   }
 
   {
@@ -702,25 +742,26 @@ const show = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ?
     two.forEach((f) => f.close());
   }
 
-  // Both transports hand room events to it.
-  {
-    const node = fakeRtcNode();
-    const conn = await connectNode(node.lk, { ...grantWith(null), can: ["data.publish"] });
+  // The whole connection: the relay's messages, and either link dropping.
+  for (const [where, fake, connect] of [["Node", fakeRtcNode, connectNode], ["Browser", fakeLivekitClient, connectBrowser]]) {
+    const conn = await connect(fake().lk, { ...grantWith(null), can: ["data.publish"] });
     const room = FakeRoom.last;
-    const { failsafe, seen } = watch(conn, { timeoutMs: 0 });
-    room.fire("DataReceived", bytes, { identity: "pilot" }, 0, "drive");
-    room.fire("Reconnecting");
-    check("Node: conn.failsafe follows the room", seen.join() === "stop:reconnecting" && typeof failsafe.close === "function", seen.join());
-    failsafe.close();
-  }
-  {
-    const web = fakeLivekitClient();
-    const conn = await connectBrowser(web.lk, { ...grantWith(null), can: ["data.publish"] });
-    const room = FakeRoom.last;
+    const relay = FakeRelay.last;
+    await sleep(5);
     const { seen } = watch(conn, { timeoutMs: 0 });
-    room.fire("DataReceived", bytes, { identity: "pilot" }, 0, "drive");
-    room.fire("ParticipantDisconnected", { identity: "pilot", metadata: "" });
-    check("Browser: conn.failsafe follows the room", seen.join() === "stop:sender_left", seen.join());
+    relay.push({ t: "joined", participant: { identity: "pilot", name: null, can: ["data.publish"], video: null } });
+    relay.push({ t: "data", topic: "drive", from: "pilot", text: "{}" });
+    relay.push({ t: "left", participant: { identity: "pilot", name: null, can: ["data.publish"], video: null } });
+    check(`${where}: conn.failsafe follows the room`, seen.join() === "stop:sender_left", seen.join());
+    relay.push({ t: "data", topic: "drive", from: "pilot", text: "{}" });
+    room.fire("Reconnecting");
+    check(`${where}: losing the video link alone stops it too, and data still goes`, seen.at(-1) === "stop:reconnecting" && conn.state === "reconnecting" && (await rejects(conn.data.send("t", "x"))) === null);
+    room.fire("Reconnected");
+    check(`${where}: connected again`, conn.state === "connected");
+    const reasons = [];
+    conn.on("disconnected", (reason) => reasons.push(reason));
+    room.fire("Disconnected", 4);
+    check(`${where}: the media server removing it ends the connection, data too`, reasons.join() === "removed" && conn.state === "disconnected" && relay.closed, reasons.join());
   }
 }
 
