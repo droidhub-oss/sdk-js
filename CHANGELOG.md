@@ -9,12 +9,13 @@ Versions before 0.6.0 were installed from GitHub and aren't on npm.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
 ### Fixed
 
 - Reserved topics: `"*"` handlers and failsafes no longer see any topic starting with `dh.` (only `dh.rpc` was left out). A v1 robot's `dh.hb` heartbeat, or a server message on a `dh.` topic, could keep a `"*"` failsafe from stopping. A handler for that exact topic still gets it.
 - Sending on a `dh.` topic is refused with `invalid_request`, as the API now refuses it.
 - RPC takes the caller from the media server only. A request whose sender isn't known yet (a connection's first moments in the room) is no longer answered as whatever identity it claims in its own `from`, so `ctx.from` can't be spoofed; its caller times out. An answer whose sender isn't known no longer resolves a call.
-
 - A room whose safety state has a version this SDK doesn't know (`droidhub.v` in its metadata) now counts as e-stopped, with a reason saying to update the SDK. It used to count as clear. A room with no version reads as before.
 
 ### Added
@@ -171,6 +172,7 @@ To upgrade a Node app that joins rooms, install `@droidhub/sdk-node`, import
 - First version: rooms, stream keys, connecting, video in and out, real-time
   data, the organisation and webhook verification, from Node and the browser.
 
+[0.9.0]: https://github.com/droidhub-oss/sdk-js/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/droidhub-oss/sdk-js/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/droidhub-oss/sdk-js/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/droidhub-oss/sdk-js/releases/tag/v0.6.0
