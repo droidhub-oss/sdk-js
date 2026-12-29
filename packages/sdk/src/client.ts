@@ -52,6 +52,12 @@ export interface DroidHubOptions {
    */
   maxRetries?: number;
   /**
+   * How long one request may take, answer included, in milliseconds. One that
+   * takes longer fails with `network_error` (status 0), and only reads are
+   * retried. Default: 60000. Pass 0 for no limit.
+   */
+  timeoutMs?: number;
+  /**
    * An API key acts for your whole organisation, so the client refuses one in
    * a browser: pages connect with stream keys your server mints. Set this
    * only for a tool that never leaves trusted hands.
@@ -158,6 +164,9 @@ export interface WebhookEndpointInput {
 }
 
 const DEFAULT_BASE_URL = "https://platform.droidhub.cloud";
+/** ERR-6: a request that gets no answer for a minute fails. */
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /**
  * The DroidHub client. Give it either kind of key: an API key acts for its
@@ -286,6 +295,10 @@ export class DroidHub {
         "API keys act for your whole organisation, so keep them on your server. In a browser, use a stream key your server mints with dh.room(id).keys.create(). For a trusted internal tool, pass dangerouslyAllowBrowser: true."
       );
     }
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (typeof timeoutMs !== "number" || !(timeoutMs >= 0)) {
+      throw new DroidHubError("invalid_request", "timeoutMs must be a number of milliseconds, 0 or more (0: no limit).");
+    }
     const runtimeFetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
     if (!runtimeFetch) throw new DroidHubError("unsupported", "No fetch in this runtime: pass options.fetch.");
     const http: HttpOptions = (this.http = {
@@ -293,6 +306,8 @@ export class DroidHub {
       baseUrl: (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, ""),
       fetch: runtimeFetch,
       maxRetries: Math.max(0, Math.floor(options.maxRetries ?? 2)),
+      // setTimeout can't wait longer than 2^31 - 1 ms (24.8 days): past that is no limit in practice.
+      timeoutMs: Math.min(timeoutMs, MAX_TIMER_MS),
     });
 
     const room = ((id: string) => roomHandle(http, id)) as Rooms;

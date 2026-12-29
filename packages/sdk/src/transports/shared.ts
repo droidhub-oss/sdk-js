@@ -61,11 +61,23 @@ export function participantFrom(identity: string, name: string | undefined, meta
   };
 }
 
-/** The e-stop the platform keeps in the room's metadata. */
+/** The version of the room's state (`droidhub.v` in its metadata) this SDK reads. */
+export const ROOM_STATE_VERSION = 1;
+
+/**
+ * The e-stop the platform keeps in the room's metadata. A room state whose
+ * version this SDK doesn't know can't say whether the room is e-stopped, so
+ * it counts as e-stopped (fail safe). No version at all (an older server)
+ * reads as usual.
+ */
 export function estopFrom(roomMetadata: string | undefined): EstopState | null {
-  const state = parseJson(roomMetadata)?.droidhub as { estop?: { at?: unknown; reason?: unknown } } | undefined;
-  const estop = state?.estop;
-  if (!estop || typeof estop.at !== "string") return null;
+  const state = parseJson(roomMetadata)?.droidhub;
+  if (!state || typeof state !== "object") return null;
+  const { v, estop } = state as { v?: unknown; estop?: { at?: unknown; reason?: unknown } | null };
+  if ("v" in state && v !== ROOM_STATE_VERSION) {
+    return { at: "", reason: `This SDK can't read the room's safety state (version ${JSON.stringify(v)}): update it.` };
+  }
+  if (!estop || typeof estop !== "object" || typeof estop.at !== "string") return null;
   return { at: estop.at, reason: typeof estop.reason === "string" ? estop.reason : null };
 }
 

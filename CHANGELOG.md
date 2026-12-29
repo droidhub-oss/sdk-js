@@ -15,9 +15,13 @@ Versions before 0.6.0 were installed from GitHub and aren't on npm.
 - Sending on a `dh.` topic is refused with `invalid_request`, as the API now refuses it.
 - RPC takes the caller from the media server only. A request whose sender isn't known yet (a connection's first moments in the room) is no longer answered as whatever identity it claims in its own `from`, so `ctx.from` can't be spoofed; its caller times out. An answer whose sender isn't known no longer resolves a call.
 
+- A room whose safety state has a version this SDK doesn't know (`droidhub.v` in its metadata) now counts as e-stopped, with a reason saying to update the SDK. It used to count as clear. A room with no version reads as before.
+
 ### Added
 
 - Error codes the API sends: `usage_limit_reached` and `spend_cap_reached` (402), `card_required` (402), `recording_in_progress` (409), `safety_unavailable` (503).
+- `timeoutMs` on the client: a request with no answer after it fails with `network_error`. Default 60000; 0 for no limit. Requests used to wait forever. Reads that time out are retried; writes aren't.
+- Every API request sends `DroidHub-SDK: js/<version>`, so the API knows which SDK called. `VERSION` is exported.
 
 ## [0.8.0] - 2026-12-17
 
