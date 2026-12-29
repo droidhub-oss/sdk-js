@@ -187,6 +187,7 @@ try {
   cleanup.push(async () => stopFrames());
   const dataOnly = await join(apiKey, room.id, { identity: "data-only", can: ["data.publish"] });
   const tooLate = await rejects(handle.participants.update("data-only", { can: ["video.receive", "data.publish"] }));
+  check("the list says who joined for data alone", (await handle.participants.get("data-only"))?.media === false && (await handle.participants.get("cam"))?.media === true);
   check("a connection that joined for data alone can't be given video", tooLate?.code === "media_fixed" && tooLate.status === 409, tooLate?.code);
   await dataOnly.disconnect();
   const carol = await join(apiKey, room.id, { identity: "carol", can: ["audio.receive", "data.publish"] });

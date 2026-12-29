@@ -112,8 +112,9 @@ export interface RoomHandle {
     /**
      * Change what a live connection may do, without it reconnecting: turn its
      * receiving, audio.publish (to mute it) and data.publish on or off.
-     * video.publish stays as it connected. Works on connections made through
-     * API v2.
+     * video.publish stays as it connected, and a connection that joined for
+     * data alone can't be given video or audio. Works on connections made
+     * through API v2.
      */
     update(identity: string, input: { can: Capability[] }): Promise<RoomParticipant>;
     /** Disconnect someone. Their key still works: revoke it to keep them out. */

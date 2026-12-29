@@ -384,7 +384,7 @@ no WebRTC at all.
 
 `participants.update` changes what a live connection may do without it
 reconnecting: receiving, `audio.publish` (to mute someone) and `data.publish`
-turn on or off at once. `video.publish` stays as the connection was granted
+turn on or off at once (`can: []` leaves it only listening to data). `video.publish` stays as the connection was granted
 (`publish_fixed`), a connection that joined for data alone can't be given video
 or audio (`media_fixed`), and only connections made through API v2 can change
 (`not_updatable`). `remove` disconnects someone; revoke their key to keep them

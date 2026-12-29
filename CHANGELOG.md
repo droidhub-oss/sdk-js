@@ -46,6 +46,8 @@ before this one can't send data once the server moves**: they are refused with
 ### Added
 
 - `on("refused")`: a message you sent wasn't carried, and why.
+- `RoomParticipant.media`: whether a connection has video and audio, or joined for
+  data alone.
 - Error codes `room_paused`, `media_fixed`, `pause_unconfirmed`, `unavailable`
   and `sdk_outdated`; events `stream.paused` and `stream.resumed`.
 

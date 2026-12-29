@@ -50,6 +50,8 @@ export interface RoomParticipant {
   video: string | null;
   /** The stream key it connected with; null for an API key or the dashboard. */
   keyId: string | null;
+  /** Whether it has video and audio. One that joined for data alone doesn't, and can't be given any. */
+  media: boolean;
   /** What it publishes now. Servers before 0.6 send none. */
   tracks?: ParticipantTrack[];
   joinedAt: Timestamp;
