@@ -31,6 +31,8 @@ before this one can't send data once the server moves**: they are refused with
   `send()` fails with `not_connected`.
 - `reliable: false` keeps only the newest message on each topic while a link is
   behind, instead of dropping messages at random.
+- An RPC answer over 15 KiB, or one that isn't JSON, fails the call at once
+  (`payload_too_large`, `rpc_error`) instead of leaving it to its timeout.
 - Every message names its sender from the first one: a newcomer's no longer
   arrive with `from: null`.
 - Messages that arrive before `connect()` returns reach handlers added right

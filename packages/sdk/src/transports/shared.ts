@@ -176,8 +176,17 @@ class Rpc {
         response = { rpc: 1, kind: "res", id: request.id, ok: false, error: { code, message } };
       }
     }
-    // Without data.publish (or while the room is paused) there's no way to answer: the caller times out.
-    await this.send(from, response).catch(() => {});
+    try {
+      await this.send(from, response);
+    } catch (err) {
+      // Without data.publish (or while the room is paused) there's no way to answer: the caller times out.
+      const code = err instanceof DroidHubError ? err.code : "rpc_error";
+      if (code !== "payload_too_large" && code !== "rpc_error") return;
+      // Too large, or not JSON: say so instead of leaving the caller to its timeout.
+      const why = code === "rpc_error" ? "isn't JSON" : "is too large";
+      const message = `The answer to ${request.method} ${why}. ${err instanceof Error ? err.message : ""}`.trim();
+      await this.send(from, { rpc: 1, kind: "res", id: request.id, ok: false, error: { code, message } }).catch(() => {});
+    }
   }
 
   close(): void {

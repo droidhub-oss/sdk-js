@@ -651,6 +651,22 @@ const PAUSED = { at: "2026-12-29T10:00:00Z", reason: "test" };
   }
 
   {
+    // An answer that can't be sent as it is fails the call, rather than leaving it to its timeout.
+    const sent = [];
+    const c = coreOn(openLink(sent));
+    c.rpc.handle("log", () => "x".repeat(16 * 1024));
+    c.rpc.handle("count", () => 1n);
+    const ask = (method) =>
+      c.receive(dataMessage("dh.rpc", "pilot", new TextEncoder().encode(`{"rpc":1,"kind":"req","id":"${method}","method":"${method}","from":"pilot","payload":null}`)));
+    ask("log");
+    ask("count");
+    await sleep(10);
+    const answers = Object.fromEntries(sent.map((m) => JSON.parse(m.payload)).map((a) => [a.id, a]));
+    check("rpc: an answer over 15 KiB fails the call with payload_too_large", answers.log?.error?.code === "payload_too_large", JSON.stringify(answers.log)?.slice(0, 200));
+    check("rpc: an answer that isn't JSON fails it with rpc_error", answers.count?.error?.code === "rpc_error", JSON.stringify(answers.count));
+  }
+
+  {
     const c = core();
     const all = [];
     const exact = [];
