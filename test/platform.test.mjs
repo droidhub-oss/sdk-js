@@ -1,6 +1,6 @@
 // What a server can do to a room it doesn't sit in, and what connections
 // hear about it: who's connected, changing what they may do, sending data
-// from the server, the e-stop, RPC between connections, sessions, and the
+// from the server, the pause, RPC between connections, sessions, and the
 // org (keys, invitations, members, webhooks), media settings, the event log
 // and webhook deliveries. Needs an API key with every scope.
 import { DroidHub, DroidHubError } from "../packages/sdk-node/dist/index.js";
@@ -92,7 +92,7 @@ try {
   const asBob = await new DroidHub({ key: bobKey.streamKey, baseUrl }).whoami();
   check("dh.whoami() for a stream key", asBob.kind === "stream" && asBob.roomId === room.id && asBob.identity === "bob" && asBob.keyId === bobKey.key.id);
   check("dh.keys.get", (await dh.keys.get(bobKey.key.id)).label === "bob");
-  check("a new room isn't e-stopped", (await handle.get()).estop === null);
+  check("a new room isn't paused", (await handle.get()).paused === null);
 
   /* ----------------------------------------------- who's connected */
   const alice = await join(apiKey, room.id, { identity: "alice", name: "Alice" });
@@ -106,8 +106,7 @@ try {
   check("a room's stream key sees who's connected", viaKey.length === 2);
 
   /* ------------------------------------- changing what a connection may do */
-  // The media server announces a newcomer to the others about 3 s after it joins.
-  await waitFor("alice to see bob", async () => alice.participants().some((p) => p.identity === "bob"), 10000);
+  await waitFor("alice to see bob", async () => alice.participants().some((p) => p.identity === "bob"), 1000);
   const bobCan = [];
   bob.on("capabilities", (can) => bobCan.push(can.join()));
   const aliceSees = [];
@@ -158,35 +157,40 @@ try {
   check("a call nobody answers times out", silent?.code === "rpc_timeout");
   check('RPC traffic stays out of "*"', !everything.includes("dh.rpc"));
 
-  /* ------------------------------------------------------ e-stop */
-  const bobEstop = [];
-  bob.on("estop", (e) => bobEstop.push(e));
-  const latched = await handle.estop("test stop");
-  check("room.estop latches", latched.reason === "test stop" && (await handle.get()).estop?.reason === "test stop");
-  await waitFor("bob to hear the e-stop", async () => bobEstop.length === 1);
-  check('connections hear it ("estop") and see it', bob.estop?.reason === "test stop" && bobEstop[0].reason === "test stop");
+  /* ------------------------------------------------------- pause */
+  const bobPaused = [];
+  bob.on("paused", (p) => bobPaused.push(p));
+  const pause = await handle.pause("test pause");
+  check("room.pause pauses it", pause.reason === "test pause" && (await handle.get()).paused?.reason === "test pause");
+  await waitFor("bob to hear the pause", async () => bobPaused.length === 1);
+  check('connections hear it ("paused") and see it', bob.paused?.reason === "test pause" && bobPaused[0].reason === "test pause");
   const stopped = await rejects(bob.data.send("chat", "during"));
-  check("nobody can send while it's latched", stopped?.code === "estopped");
+  check("nobody can send while it's paused", stopped?.code === "room_paused");
   const serverStopped = await rejects(handle.data.send("cmd", "during"));
-  check("not even the server", serverStopped?.code === "estopped" && serverStopped.status === 409);
-  check("rooms list shows it", (await dh.room.list()).find((r) => r.id === room.id)?.estop?.reason === "test stop");
-  await handle.clearEstop();
-  await waitFor("bob to hear it cleared", async () => bobEstop.length === 2);
-  check("room.clearEstop clears it, and connections hear that", bob.estop === null && bobEstop[1] === null);
+  check("not even the server", serverStopped?.code === "room_paused" && serverStopped.status === 409);
+  check("rooms list shows it", (await dh.room.list()).find((r) => r.id === room.id)?.paused?.reason === "test pause");
+  await handle.resume();
+  await waitFor("bob to hear it resumed", async () => bobPaused.length === 2);
+  check("room.resume resumes it, and connections hear that", bob.paused === null && bobPaused[1] === null);
   const after = collect(alice, "after");
   await waitFor("bob's data permission back", async () => {
     await bob.data.send("after", "ok").catch(() => {});
     await sleep(200);
     return after.length > 0;
   });
-  check("data flows again after it's cleared", after[0].from === "bob");
+  check("data flows again after it's resumed", after[0].from === "bob");
 
   /* ------------------------------ video.receive granted mid-connection */
   const cam = await join(apiKey, room.id, { identity: "cam", can: ["video.publish"] });
   const video = await cam.video.publish({ width: 160, height: 90 });
   const stopFrames = pushFrames(video);
   cleanup.push(async () => stopFrames());
-  const carol = await join(apiKey, room.id, { identity: "carol", can: ["data.publish"] });
+  const dataOnly = await join(apiKey, room.id, { identity: "data-only", can: ["data.publish"] });
+  const tooLate = await rejects(handle.participants.update("data-only", { can: ["video.receive", "data.publish"] }));
+  check("the list says who joined for data alone", (await handle.participants.get("data-only"))?.media === false && (await handle.participants.get("cam"))?.media === true);
+  check("a connection that joined for data alone can't be given video", tooLate?.code === "media_fixed" && tooLate.status === 409, tooLate?.code);
+  await dataOnly.disconnect();
+  const carol = await join(apiKey, room.id, { identity: "carol", can: ["audio.receive", "data.publish"] });
   await sleep(1500);
   check("a connection without video.receive gets no video", carol.video.streams().length === 0);
   const carolStream = new Promise((resolve) => carol.video.on("stream", resolve));

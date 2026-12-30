@@ -7,13 +7,13 @@
     "packages/sdk-node"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "prepare": "npm run build",
     "build": "npm run build -w @droidhub/sdk && npm run build -w @droidhub/sdk-node",
     "typecheck": "npm run build -w @droidhub/sdk && npm run typecheck -w @droidhub/sdk-node && npm run typecheck -w @droidhub/sdk",
-    "test": "npm run build && npm run test:types && node test/unit.test.mjs && node test/split.test.mjs",
+    "test": "npm run build && npm run test:types && node test/unit.test.mjs && node test/link.test.mjs && node test/split.test.mjs",
     "test:types": "tsc -p test/types/node.json && tsc -p test/types/browser.json",
     "test:live": "npm run build && node test/node.test.mjs && node test/platform.test.mjs",
     "test:browser": "npm run build && node test/browser.test.mjs"

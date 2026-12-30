@@ -3,8 +3,7 @@
  * video out, send and receive real-time data, and manage rooms, keys and
  * orgs. What the video and data mean is up to your app.
  *
- * The runtime entry points (node, browser) add the transport that joins
- * rooms; package.json picks the right one.
+ * The runtime entry points (node, browser) add what carries video and audio; package.json picks the right one.
  */
 export { DroidHub } from "./client.js";
 export type { AuditListOptions, DroidHubOptions, Events, RoomHandle, Rooms, WebhookEndpointInput } from "./client.js";
@@ -18,6 +17,7 @@ export type {
   AudioPublishOptions,
   ConnectionState,
   DataMessage,
+  DisconnectReason,
   Failsafe,
   FailsafeOptions,
   FailsafeReason,

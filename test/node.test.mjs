@@ -22,9 +22,9 @@ try {
   const viewerKey = await dh.room(room.id).keys.create({ can: ["video.receive", "data.publish"], label: "viewer" });
   check("dh.room(id).keys.list", (await dh.room(room.id).keys.list()).length === 2);
   const grant = await dh.room(room.id).grant({ identity: "inspector", can: ["data.publish"] });
-  check("dh.room(id).grant returns a grant without joining", grant.transport.kind === "livekit" && grant.can.join() === "data.publish");
+  check("dh.room(id).grant returns a grant without joining", grant.data.kind === "websocket" && grant.transport === null && grant.can.join() === "data.publish");
   const plain = await dh.room(room.id).grant({ identity: "logger" });
-  check("an API key's connection receives and sends data unless it asks to publish", plain.can.join() === "video.receive,audio.receive,data.publish" && plain.video === null, plain.can.join());
+  check("an API key's connection receives and sends data unless it asks to publish", plain.can.join() === "video.receive,audio.receive,data.publish" && plain.video === null && plain.transport.kind === "livekit", plain.can.join());
   const brief = await dh.room(room.id).keys.create({ can: ["video.receive"], expiresIn: 120 });
   const briefGrant = await new DroidHub({ key: brief.streamKey, baseUrl }).room(room.id).grant();
   const outlives = new Date(briefGrant.expiresAt) - new Date(brief.key.expiresAt);
@@ -63,12 +63,7 @@ try {
   const hostInfo = viewer.participants().find((p) => p.identity === "host-laptop");
   check("participants() shows the host and what it may do", hostInfo?.video === "main" && hostInfo.can.join() === "video.publish", JSON.stringify(hostInfo));
 
-  // Sent before the room has announced the viewer: delivered, maybe without a sender.
-  await viewer.data.send("pointer", JSON.stringify({ x: 0.1, y: 0.1, buttons: 0 }), { reliable: true });
-  await waitFor("the early pointer message", async () => host.out.includes('{"x":0.1,"y":0.1,"buttons":0}'), 5000);
-  check("a newcomer's first message arrives even before it's announced", true);
-  // Once the host knows the viewer, every message names its sender.
-  await waitFor("the host to see the viewer", async () => host.out.includes(`JOINED ${viewerId}`), 10000);
+  check("the host already knows the viewer", host.out.includes(`JOINED ${viewerId}`));
   await viewer.data.send("pointer", JSON.stringify({ x: 0.5, y: 0.25, buttons: 1 }), { reliable: false });
   await waitFor("the pointer message", async () => host.out.includes('{"x":0.5,"y":0.25,"buttons":1}'), 5000);
   check("pointer data reaches the host, from the viewer", host.out.includes(`POINTER ${viewerId} {"x":0.5,"y":0.25,"buttons":1}`));
@@ -80,7 +75,7 @@ try {
   const revoked = await dh.keys.revoke(hostKey.key.id);
   check("dh.keys.revoke disconnects the holder", revoked.disconnected === 1 && revoked.key.revokedAt);
   await waitFor("the host to be told", async () => host.out.includes("HOST DISCONNECTED"), 10000);
-  check("the host's connection hears it was disconnected", true);
+  check("the host's connection hears it was removed", host.out.includes("HOST DISCONNECTED removed"), host.out.trim().split("\n").at(-1));
   await waitFor("the viewer to be told", async () => left.includes("host-laptop") && ended.includes("host-laptop"), 10000);
   check("the viewer sees the host leave and its video end", true);
   const again = await rejects(new DroidHub({ key: hostKey.streamKey, baseUrl }).room(room.id).connect());

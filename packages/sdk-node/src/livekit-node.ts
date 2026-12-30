@@ -1,30 +1,25 @@
 import { createRequire } from "node:module";
 import type * as LiveKit from "@livekit/rtc-node";
 import {
-  ConnectionCore,
   DroidHubError,
   audioPlan,
-  dataMessage,
-  participantFrom,
+  grantedCan,
+  mediaEndReason,
   registerTransport,
   requireCapability,
+  videoNameFrom,
   videoPlan,
   type AudioFormat,
   type AudioFrame,
   type AudioPlan,
   type AudioPublishOptions,
-  type Capability,
-  type ConnectionGrant,
-  type ConnectionState,
-  type Failsafe,
-  type FailsafeOptions,
-  type EstopState,
+  type ConnectionCore,
   type FrameSource,
-  type GrantMedia,
   type LocalAudio,
   type LocalVideo,
+  type MediaGrant,
+  type MediaSession,
   type MediaTrackLike,
-  type Participant,
   type RemoteAudio,
   type RemoteVideo,
   type RoomConnection,
@@ -34,9 +29,9 @@ import {
 } from "@droidhub/sdk/internal";
 
 /**
- * LiveKit (WebRTC) from Node, through @livekit/rtc-node. Its native library
- * loads when the first connection is made, so an app that imports this
- * package but only manages rooms never loads it.
+ * Video and audio over LiveKit (WebRTC) from Node, through
+ * @livekit/rtc-node. Its native library loads with the first connection that
+ * has media, so an app that only manages rooms or sends data never loads it.
  */
 
 type LK = typeof LiveKit;
@@ -77,64 +72,46 @@ async function loadLiveKit(): Promise<LK> {
   }
 }
 
-registerTransport("livekit", async (grant) => connectNode(await loadLiveKit(), grant));
+registerTransport("livekit", async (grant, core) => joinMedia(await loadLiveKit(), grant, core));
 
-/** Join a room with this @livekit/rtc-node module (the tests hand in a stand-in). */
-export async function connectNode(lk: LK, grant: ConnectionGrant): Promise<RoomConnection> {
+/** Join a room's media with this @livekit/rtc-node module (the tests hand in a stand-in). */
+export async function joinMedia(lk: LK, grant: MediaGrant, core: ConnectionCore): Promise<MediaSession> {
   const room = new lk.Room();
   // Listen before joining: tracks already in the room are subscribed as the
   // join completes, and their events would be missed otherwise.
-  const connection = new NodeConnection(lk, room, grant);
+  const session = new NodeMedia(lk, room, grant, core);
   try {
-    // The connection subscribes to each kind it may receive (subscriptions()),
+    // The session subscribes to each kind it may receive (subscriptions()),
     // and follows its capabilities when they change.
     await room.connect(grant.transport.url, grant.transport.token, { autoSubscribe: false, dynacast: false });
   } catch (err) {
-    throw new DroidHubError("connect_failed", `Couldn't join the room: ${String(err)}`);
+    throw new DroidHubError("connect_failed", `Couldn't join the room's video and audio: ${String(err)}`);
   }
-  connection.joined();
-  return connection;
+  session.joined();
+  return session;
 }
 
-class NodeConnection implements RoomConnection {
+class NodeMedia implements MediaSession {
   readonly video: RoomConnection["video"];
   readonly audio: RoomConnection["audio"];
-  readonly data: RoomConnection["data"];
-  readonly rpc: RoomConnection["rpc"];
 
-  private readonly core: ConnectionCore;
   private readonly remote = new Map<string, RemoteVideo>();
   private readonly sounds = new Map<string, RemoteAudio>();
 
   constructor(
     private readonly lk: LK,
     private readonly room: LiveKit.Room,
-    grant: ConnectionGrant
+    grant: MediaGrant,
+    private readonly core: ConnectionCore
   ) {
-    const core = (this.core = new ConnectionCore(grant, (topic, bytes, options) =>
-      this.local.publishData(bytes, {
-        reliable: options?.reliable ?? true,
-        topic,
-        destination_identities: options?.to,
-      })
-    ));
     const E = lk.RoomEvent;
 
-    room.on(E.ParticipantConnected, (p) => core.events.emit("participant.joined", this.toParticipant(p)));
-    room.on(E.ParticipantDisconnected, (p) => core.events.emit("participant.left", this.toParticipant(p)));
     room.on(E.ParticipantMetadataChanged, (metadata, p) => {
-      if (p.identity === core.identity) core.ownGrant(metadata);
-      else core.events.emit("participant.updated", participantFrom(p.identity, p.name, metadata));
+      if (p.identity === core.identity) this.allowed(metadata);
     });
-    room.on(E.RoomMetadataChanged, (metadata) => core.roomMetadata(metadata));
-    room.on(E.Reconnecting, () => core.link("reconnecting"));
-    room.on(E.Reconnected, () => core.link("connected"));
-    room.on(E.Disconnected, (reason) => core.link("disconnected", String(reason)));
-    // A newcomer's first messages can arrive before the room announces it
-    // (about 2 s), and rtc-node then can't say who sent them: `from` is null.
-    room.on(E.DataReceived, (payload, participant, _kind, topic) => {
-      core.receive(dataMessage(topic ?? "", participant?.identity ?? null, payload));
-    });
+    room.on(E.Reconnecting, () => core.linkState("media", "reconnecting"));
+    room.on(E.Reconnected, () => core.linkState("media", "connected"));
+    room.on(E.Disconnected, (reason) => core.end(mediaEndReason(reason)));
     room.on(E.TrackPublished, (publication) => {
       if (this.wants(publication.kind)) publication.setSubscribed(true);
     });
@@ -170,34 +147,12 @@ class NodeConnection implements RoomConnection {
       on: (event: string, handler: (value: never) => void) =>
         core.audios.on(event, handler as (value: RemoteAudio | boolean) => void),
     };
-    this.data = {
-      send: (topic, payload, options) => core.send(topic, payload, options),
-      on: (topic, handler) => core.messages.on(topic, handler),
-    };
-    this.rpc = core.rpc;
   }
 
-  get roomId(): string {
-    return this.core.roomId;
-  }
-  get identity(): string {
-    return this.core.identity;
-  }
-  get can(): readonly Capability[] {
-    return this.core.can;
-  }
-  get state(): ConnectionState {
-    return this.core.state;
-  }
-  get estop(): EstopState | null {
-    return this.core.estop;
-  }
-  get media(): GrantMedia | null {
-    return this.core.media;
-  }
-
-  participants(): Participant[] {
-    return [...this.room.remoteParticipants.values()].map((p) => this.toParticipant(p));
+  /** What the media server lets this connection do, which rtc-node only shows in its metadata. */
+  private allowed(metadata: string | undefined): void {
+    const can = grantedCan(metadata);
+    if (can) this.core.mediaAllows((capability) => can.includes(capability));
   }
 
   /** Whether this connection takes a track of this kind. */
@@ -218,10 +173,9 @@ class NodeConnection implements RoomConnection {
     }
   }
 
-  /** The join finished: take in the room's state, subscribe, and pick up anything already subscribed. */
+  /** The join finished: subscribe, and pick up anything already subscribed. */
   joined(): void {
-    this.core.roomMetadata(this.room.metadata, true);
-    this.core.ownGrant(this.room.localParticipant?.metadata);
+    this.allowed(this.room.localParticipant?.metadata);
     this.subscriptions();
     for (const participant of this.room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
@@ -242,8 +196,8 @@ class NodeConnection implements RoomConnection {
   ): void {
     const key = publication.sid ?? participant.identity;
     if (this.remote.has(key)) return;
-    const owner = this.toParticipant(participant);
-    const video = this.remoteVideo(track, owner.identity, owner.video ?? publication.name ?? "main");
+    const name = videoNameFrom(participant.metadata) ?? publication.name ?? "main";
+    const video = this.remoteVideo(track, participant.identity, name);
     this.remote.set(key, video);
     this.core.videos.emit("stream", video);
   }
@@ -283,7 +237,7 @@ class NodeConnection implements RoomConnection {
     input: AudioFormat | MediaTrackLike | "microphone",
     options?: AudioPublishOptions
   ): Promise<LocalAudio> {
-    requireCapability(this.can, "audio.publish");
+    requireCapability(this.core.can, "audio.publish");
     if (typeof input === "string" || !("sampleRate" in input) || !("channels" in input)) {
       throw new DroidHubError(
         "invalid_request",
@@ -327,21 +281,8 @@ class NodeConnection implements RoomConnection {
     };
   }
 
-  failsafe(options?: FailsafeOptions): Failsafe {
-    return this.core.failsafe(options);
-  }
-
-  on(event: string, handler: (value: never) => void): () => void {
-    return this.core.events.on(event, handler as (value: unknown) => void);
-  }
-
   async disconnect(): Promise<void> {
     await this.room.disconnect();
-    this.core.link("disconnected", "client");
-  }
-
-  private toParticipant(p: LiveKit.RemoteParticipant): Participant {
-    return participantFrom(p.identity, p.name, p.metadata);
   }
 
   private get local(): LiveKit.LocalParticipant {
@@ -355,7 +296,7 @@ class NodeConnection implements RoomConnection {
     name: string,
     options?: VideoPublishOptions
   ): Promise<LocalVideo> {
-    requireCapability(this.can, "video.publish");
+    requireCapability(this.core.can, "video.publish");
     if (typeof input === "string" || !("width" in input) || !("height" in input)) {
       throw new DroidHubError(
         "invalid_request",

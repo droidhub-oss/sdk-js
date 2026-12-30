@@ -7,6 +7,7 @@
 export * from "./connection.js";
 export * from "./failsafe.js";
 export * from "./media.js";
+export * from "./room.js";
 export * from "./transports/shared.js";
 export { DroidHubError } from "./errors.js";
 export type * from "./types.js";

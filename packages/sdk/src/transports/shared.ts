@@ -13,17 +13,12 @@ import type {
   RpcHandler,
   SendOptions,
 } from "../connection.js";
-import type { Capability, ConnectionGrant, EstopState, GrantMedia } from "../types.js";
+import type { LinkSnapshot } from "../link.js";
+import type { Capability, ConnectionGrant, GrantMedia, PauseState } from "../types.js";
 
 export { Hub };
 
 const decoder = new TextDecoder();
-const encoder = new TextEncoder();
-
-export function toBytes(payload: Uint8Array | string): Uint8Array {
-  return typeof payload === "string" ? encoder.encode(payload) : payload;
-}
-
 export function dataMessage(topic: string, from: string | null, bytes: Uint8Array): DataMessage {
   return {
     topic,
@@ -44,41 +39,16 @@ function parseJson(text: string | undefined): Record<string, unknown> | null {
   }
 }
 
-/** What the platform granted a connection, from its metadata; null when it doesn't say. */
+/** The capabilities in a participant's metadata on the media server; null when it doesn't say. */
 export function grantedCan(metadata: string | undefined): Capability[] | null {
   const can = parseJson(metadata)?.can;
   return Array.isArray(can) ? can.filter((c): c is Capability => typeof c === "string") : null;
 }
 
-/** What the platform put in a participant's metadata. */
-export function participantFrom(identity: string, name: string | undefined, metadata: string | undefined): Participant {
+/** The name a participant's video goes by, from its metadata on the media server. */
+export function videoNameFrom(metadata: string | undefined): string | null {
   const camera = parseJson(metadata)?.camera;
-  return {
-    identity,
-    name: name || undefined,
-    can: grantedCan(metadata) ?? [],
-    video: typeof camera === "string" ? camera : null,
-  };
-}
-
-/** The version of the room's state (`droidhub.v` in its metadata) this SDK reads. */
-export const ROOM_STATE_VERSION = 1;
-
-/**
- * The e-stop the platform keeps in the room's metadata. A room state whose
- * version this SDK doesn't know can't say whether the room is e-stopped, so
- * it counts as e-stopped (fail safe). No version at all (an older server)
- * reads as usual.
- */
-export function estopFrom(roomMetadata: string | undefined): EstopState | null {
-  const state = parseJson(roomMetadata)?.droidhub;
-  if (!state || typeof state !== "object") return null;
-  const { v, estop } = state as { v?: unknown; estop?: { at?: unknown; reason?: unknown } | null };
-  if ("v" in state && v !== ROOM_STATE_VERSION) {
-    return { at: "", reason: `This SDK can't read the room's safety state (version ${JSON.stringify(v)}): update it.` };
-  }
-  if (!estop || typeof estop !== "object" || typeof estop.at !== "string") return null;
-  return { at: estop.at, reason: typeof estop.reason === "string" ? estop.reason : null };
+  return typeof camera === "string" ? camera : null;
 }
 
 export function requireCapability(can: readonly Capability[], needed: Capability): void {
@@ -172,7 +142,7 @@ class Rpc {
 
     if (envelope.kind === "res") {
       const call = this.pending.get(envelope.id);
-      // Only the connection that was called can answer, and only when the media server says it's them.
+      // Only the connection that was called can answer, and only when the relay says it's them.
       if (!call || message.from === null || message.from !== call.to) return;
       this.pending.delete(envelope.id);
       clearTimeout(call.timer);
@@ -180,8 +150,7 @@ class Rpc {
       else call.reject(new DroidHubError(envelope.error?.code ?? "rpc_error", envelope.error?.message ?? "The call failed."));
       return;
     }
-    // The caller is who the media server says sent it, never what the request claims: a request
-    // whose sender isn't known yet (a newcomer's first moments) goes unanswered and its caller times out.
+    // The caller is who the relay says sent it, never what the request claims.
     if (envelope.kind === "req" && message.from) void this.answer(envelope, message.from);
   }
 
@@ -207,8 +176,17 @@ class Rpc {
         response = { rpc: 1, kind: "res", id: request.id, ok: false, error: { code, message } };
       }
     }
-    // Without data.publish (or while e-stopped) there's no way to answer: the caller times out.
-    await this.send(from, response).catch(() => {});
+    try {
+      await this.send(from, response);
+    } catch (err) {
+      // Without data.publish (or while the room is paused) there's no way to answer: the caller times out.
+      const code = err instanceof DroidHubError ? err.code : "rpc_error";
+      if (code !== "payload_too_large" && code !== "rpc_error") return;
+      // Too large, or not JSON: say so instead of leaving the caller to its timeout.
+      const why = code === "rpc_error" ? "isn't JSON" : "is too large";
+      const message = `The answer to ${request.method} ${why}. ${err instanceof Error ? err.message : ""}`.trim();
+      await this.send(from, { rpc: 1, kind: "res", id: request.id, ok: false, error: { code, message } }).catch(() => {});
+    }
   }
 
   close(): void {
@@ -230,8 +208,8 @@ export type MediaPermission = {
   canSubscribe: boolean;
 };
 
-/** Whether the media server already allows a capability. data.publish isn't checked: an e-stop withholds it. */
-function permits(permission: MediaPermission, capability: Capability): boolean {
+/** Whether the media server already allows a capability. Sending data isn't its business. */
+export function permits(permission: MediaPermission, capability: Capability): boolean {
   const source = (name: "camera" | "microphone") =>
     permission.canPublish && (permission.sources === "all" || permission.sources.includes(name));
   switch (capability) {
@@ -247,10 +225,45 @@ function permits(permission: MediaPermission, capability: Capability): boolean {
   }
 }
 
+/** Why a connection ended. */
+export type EndReason = "client" | "superseded" | "removed" | "room_closed" | "server_shutdown" | "network";
+
+/** The same, from LiveKit's DisconnectReason. */
+export function mediaEndReason(reason: unknown): EndReason {
+  switch (Number(reason ?? 0)) {
+    case 1:
+      return "client";
+    case 2:
+      return "superseded";
+    case 3:
+      return "server_shutdown";
+    case 4:
+      return "removed";
+    case 5: // the room was deleted
+    case 10: // or closed
+      return "room_closed";
+    default:
+      return "network";
+  }
+}
+
+const encoder = new TextEncoder();
+const MAX_TOPIC = 128;
+/** The most a message carries, in bytes. */
+export const MAX_PAYLOAD = 15 * 1024;
+/** Messages and comings and goings kept for an app that is still waiting for connect() to return. */
+const MAX_WAITING = 1000;
+
+/** The data link, as the core sends through it. */
+export interface DataSender {
+  readonly up: boolean;
+  send(topic: string, payload: Uint8Array | string, options?: SendOptions): void;
+}
+
 /**
- * What every transport's connection keeps the same way: its capabilities,
- * the room's e-stop, the link state, events, data routing and RPC. The
- * transport feeds it what its media server reports and supplies `sendData`.
+ * The state of one connection, whatever carries it: capabilities, who's in
+ * the room, the pause, the link, events, data routing and RPC. The data link
+ * feeds it, and so does the media session about video and audio.
  */
 export class ConnectionCore {
   readonly roomId: string;
@@ -258,7 +271,7 @@ export class ConnectionCore {
   /** How the room asks connections to publish; null from servers that don't say. */
   readonly media: GrantMedia | null;
   can: readonly Capability[];
-  estop: EstopState | null = null;
+  paused: PauseState | null = null;
   state: ConnectionState = "connected";
 
   readonly events = new Hub<unknown>();
@@ -266,18 +279,32 @@ export class ConnectionCore {
   readonly videos = new Hub<RemoteVideo>();
   readonly audios = new Hub<RemoteAudio | boolean>();
   readonly rpc: { call: Rpc["call"]; handle: Rpc["handle"] };
+  /** Called once when the connection ends, to let go of what carries it. */
+  onEnd: () => Promise<void> = async () => {};
+  /** Settles when that's done. */
+  released: Promise<void> = Promise.resolve();
+
   private readonly rpcLayer: Rpc;
   private readonly inputWatchers = new Set<(message: DataMessage) => void>();
+  /** Everyone else in the room; null until it's joined. */
+  private roster: Map<string, Participant> | null = null;
+  /** What the platform grants, and which of it the media server already allows. */
+  private granted: readonly Capability[];
+  private allowed: (capability: Capability) => boolean = () => true;
+  /** What's down right now: the data link, the media session. */
+  private readonly down = new Set<"data" | "media">();
+  /** What happened before connect() returned, in order; null once it has. */
+  private waiting: Array<() => void> | null = [];
 
   constructor(
     grant: ConnectionGrant,
-    private readonly sendData: (topic: string, bytes: Uint8Array, options?: SendOptions) => Promise<void>
+    private readonly link: DataSender
   ) {
     this.roomId = grant.room.id;
     this.identity = grant.identity;
     this.media = grant.media ?? null;
-    this.can = grant.can;
-    this.rpcLayer = new Rpc(grant.identity, (to, envelope) =>
+    this.can = this.granted = grant.can;
+    this.rpcLayer = new Rpc(grant.identity, async (to, envelope) =>
       this.sendAllowed(RPC_TOPIC, JSON.stringify(envelope), { to: [to], reliable: true })
     );
     this.rpc = {
@@ -286,25 +313,41 @@ export class ConnectionCore {
     };
   }
 
+  /* ---------------------------------------------------------- sending */
+
   /** Send on a topic, if this connection may right now. */
   async send(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<void> {
     if (isReservedTopic(topic)) {
       throw new DroidHubError("invalid_request", `Topics starting with ${RESERVED_TOPIC_PREFIX} are reserved.`);
     }
-    await this.sendAllowed(topic, payload, options);
+    this.sendAllowed(topic, payload, options);
   }
 
   /** The checks every send makes, reserved topics included (RPC's own). */
-  private async sendAllowed(topic: string, payload: Uint8Array | string, options?: SendOptions): Promise<void> {
+  private sendAllowed(topic: string, payload: Uint8Array | string, options?: SendOptions): void {
     if (this.state === "disconnected") throw new DroidHubError("not_connected", "This connection has ended.");
+    if (!this.link.up) throw new DroidHubError("not_connected", "The link to the room is down. It's being restored.");
     requireCapability(this.can, "data.publish");
-    if (this.estop) {
-      throw new DroidHubError("estopped", "The room is e-stopped: nobody can send data until it's cleared.", 409);
+    if (this.paused) {
+      throw new DroidHubError("room_paused", "The room is paused: nobody can send data until it's resumed.", 409);
     }
-    await this.sendData(topic, toBytes(payload), options);
+    if (typeof topic !== "string" || topic.length === 0 || topic.length > MAX_TOPIC) {
+      throw new DroidHubError("invalid_request", `A topic is 1 to ${MAX_TOPIC} characters.`);
+    }
+    const size = typeof payload === "string" ? (payload.length > MAX_PAYLOAD ? payload.length : encoder.encode(payload).length) : payload.byteLength;
+    if (size > MAX_PAYLOAD) {
+      throw new DroidHubError("payload_too_large", `A message carries up to ${MAX_PAYLOAD} bytes.`, 413);
+    }
+    this.link.send(topic, payload, options);
   }
 
+  /* -------------------------------------------------------- receiving */
+
   receive(message: DataMessage): void {
+    if (this.waiting) {
+      if (this.waiting.length < MAX_WAITING) this.waiting.push(() => this.receive(message));
+      return;
+    }
     if (message.topic === RPC_TOPIC) {
       this.rpcLayer.receive(message);
       return;
@@ -319,47 +362,108 @@ export class ConnectionCore {
     this.messages.emit("*", message);
   }
 
+  /** connect() has returned and the app had its chance to listen: hand over what came in meanwhile. */
+  start(): void {
+    const waiting = this.waiting ?? [];
+    this.waiting = null;
+    for (const tell of waiting) tell();
+  }
+
   /** Sees every data message (RPC aside) before the app's handlers do. */
   watchInput(handler: (message: DataMessage) => void): () => void {
     this.inputWatchers.add(handler);
     return () => this.inputWatchers.delete(handler);
   }
 
-  /** A failsafe on this connection's link, e-stop and input. */
+  /** A failsafe on this connection's link, pause and input. */
   failsafe(options?: FailsafeOptions): Failsafe {
     return new DeviceFailsafe(this, options);
   }
 
+  /* --------------------------------------------------------- the room */
+
+  participants(): Participant[] {
+    return [...(this.roster?.values() ?? [])];
+  }
+
+  /** The room as it is on joining, or on coming back: whatever changed meanwhile is announced. */
+  joined(room: LinkSnapshot): void {
+    const now = new Map(room.participants.map((p) => [p.identity, p]));
+    const had = this.roster ?? now;
+    this.roster = now;
+    for (const p of had.values()) if (!now.has(p.identity)) this.tell("participant.left", p);
+    for (const p of now.values()) {
+      const before = had.get(p.identity);
+      if (!before) this.tell("participant.joined", p);
+      else if (JSON.stringify(before) !== JSON.stringify(p)) this.tell("participant.updated", p);
+    }
+    this.setPaused(room.paused);
+    this.setGranted(room.can);
+  }
+
+  participant(change: "joined" | "left" | "updated", participant: Participant): void {
+    this.roster ??= new Map();
+    if (change === "left") this.roster.delete(participant.identity);
+    else this.roster.set(participant.identity, participant);
+    this.tell(`participant.${change}`, participant);
+  }
+
+  /** In order with the messages: a failsafe must see a command before it sees its sender leave. */
+  private tell(event: string, participant: Participant): void {
+    if (this.waiting) this.waiting.push(() => this.events.emit(event, participant));
+    else this.events.emit(event, participant);
+  }
+
+  setPaused(paused: PauseState | null): void {
+    if (paused?.at === this.paused?.at && paused?.reason === this.paused?.reason) return;
+    this.paused = paused;
+    this.events.emit("paused", paused);
+  }
+
+  /* ---------------------------------------------------- capabilities */
+
+  /** What the platform lets this connection do changed. */
+  setGranted(can: readonly Capability[]): void {
+    this.granted = can;
+    this.settleCan();
+  }
+
   /**
-   * This connection's grant (from its metadata) or its media permission
-   * changed. A capability counts once the media server allows it too, so
-   * "capabilities" never announces something publish() would still be
-   * refused; taking one away counts at once.
+   * What the media server allows changed. A capability counts once both
+   * agree, so "capabilities" never announces something publish() would still
+   * be refused; taking one away counts at once.
    */
-  ownGrant(metadata: string | undefined, permission?: MediaPermission): void {
-    const granted = grantedCan(metadata);
-    if (!granted) return;
-    const can = permission ? granted.filter((c) => permits(permission, c)) : granted;
+  mediaAllows(allowed: (capability: Capability) => boolean): void {
+    this.allowed = allowed;
+    this.settleCan();
+  }
+
+  private settleCan(): void {
+    const can = this.granted.filter((c) => c === "data.publish" || this.allowed(c));
     if (can.length === this.can.length && can.every((c) => this.can.includes(c))) return;
     this.can = can;
     this.events.emit("capabilities", can);
   }
 
-  roomMetadata(metadata: string | undefined, quiet = false): void {
-    const estop = estopFrom(metadata);
-    if (estop?.at === this.estop?.at && estop?.reason === this.estop?.reason) return;
-    this.estop = estop;
-    if (!quiet) this.events.emit("estop", estop);
+  /* --------------------------------------------------------- the link */
+
+  /** One of the two links went down or came back: the connection is up while both are. */
+  linkState(which: "data" | "media", state: "connected" | "reconnecting"): void {
+    if (this.state === "disconnected") return;
+    if (state === "connected") this.down.delete(which);
+    else this.down.add(which);
+    const now = this.down.size === 0 ? "connected" : "reconnecting";
+    if (now === this.state) return;
+    this.state = now;
+    this.events.emit(now === "connected" ? "reconnected" : "reconnecting", undefined);
   }
 
-  link(state: ConnectionState, detail?: string): void {
-    if (state === this.state) return;
-    this.state = state;
-    if (state === "reconnecting") this.events.emit("reconnecting", undefined);
-    else if (state === "connected") this.events.emit("reconnected", undefined);
-    else {
-      this.rpcLayer.close();
-      this.events.emit("disconnected", detail ?? "");
-    }
+  /** The connection is over, both links with it. */
+  end(reason: EndReason): void {
+    if (this.state === "disconnected") return;
+    this.state = "disconnected";
+    this.released = this.onEnd().catch(() => {});
+    this.rpcLayer.close();
+    this.events.emit("disconnected", reason);
   }
 }

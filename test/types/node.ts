@@ -89,11 +89,11 @@ await kiosk.video.publish({ width: 1, height: 1 }, { resolution: "4k" });
 const handle = dh.room(roomId);
 await handle.participants.update("agent-7", { can: ["video.receive", "data.publish"] });
 await handle.data.send("turn", JSON.stringify({ driver: "agent-7" }));
-await handle.estop("Operator pressed stop");
+await handle.pause("Maintenance");
 
 // Stop when commands stop
 const failsafe = conn.failsafe({ topics: ["drive"], timeoutMs: 500 });
-failsafe.on("stop", (reason) => motors.stop()); // "timeout", "sender_left", "estop", "reconnecting", "disconnected"
+failsafe.on("stop", (reason) => motors.stop()); // "timeout", "sender_left", "paused", "reconnecting", "disconnected"
 failsafe.on("resume", () => console.log("Driving again"));
 conn.data.on("drive", (message) => {
   if (failsafe.state === "active") motors.set(message.json());

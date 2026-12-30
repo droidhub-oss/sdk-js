@@ -1,8 +1,8 @@
 # @droidhub/sdk-node
 
 [`@droidhub/sdk`](https://www.npmjs.com/package/@droidhub/sdk) for Node apps
-that join DroidHub rooms: send and receive video, audio and real-time data
-from Node, for a device, a bot or a recorder.
+with video or audio: send and receive video, audio and real-time data from
+Node, for a device, a bot or a recorder.
 
 ```sh
 npm install @droidhub/sdk-node
@@ -17,14 +17,14 @@ const camera = await conn.video.publish({ width: 1280, height: 720 });
 setInterval(() => camera.pushFrame(nextFrame()), 33); // { width, height, format: "rgba", data }
 
 conn.data.on("command", (message) => handle(message.json()));
-// Stop on 500 ms without commands, the e-stop, or the link dropping.
+// Stop on 500 ms without commands, the room being paused, or the link dropping.
 conn.failsafe({ topics: ["command"] }).on("stop", () => stopMotors());
 ```
 
 It exports everything `@droidhub/sdk` does and adds the native WebRTC library
-that joins rooms from Node, prebuilt for macOS (Apple silicon and Intel),
-Linux (x64 and arm64, glibc) and Windows (x64). A server that only manages
-rooms and keys needs `@droidhub/sdk` alone.
+that carries video and audio from Node, prebuilt for macOS (Apple silicon and Intel),
+Linux (x64 and arm64, glibc) and Windows (x64). A server that manages rooms
+and keys, or an app that joins rooms for data alone, needs only `@droidhub/sdk`.
 
 The WebRTC library logs warnings and errors only. Set
 `DROIDHUB_RTC_LOG_LEVEL=debug` to see everything it logs.

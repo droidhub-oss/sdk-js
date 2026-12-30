@@ -9,6 +9,50 @@ Versions before 0.6.0 were installed from GitHub and aren't on npm.
 
 ## [Unreleased]
 
+## [0.10.0] - Unreleased
+
+Data now goes over DroidHub's own WebSocket instead of WebRTC. **Versions
+before this one can't send data once the server moves**: they are refused with
+`sdk_outdated`.
+
+### Changed
+
+- Messages, RPC, who's in the room, permissions and pausing travel over a
+  WebSocket. WebRTC carries video and audio only, and a connection without
+  either opens none.
+- `@droidhub/sdk` alone joins rooms for data from Node. `@droidhub/sdk-node` is
+  needed for video and audio.
+- The room's e-stop is now a pause: `room.pause()` and `room.resume()` replace
+  `estop()` and `clearEstop()`; `conn.paused` and `on("paused")` replace
+  `conn.estop` and `on("estop")`; `Room.paused` replaces `Room.estop`; the type
+  is `PauseState`; the error is `room_paused`; the failsafe's reason is
+  `"paused"`. Stopping a machine in an emergency belongs on the machine.
+- A dropped data link comes back by itself for up to a minute. While it's down
+  `send()` fails with `not_connected`.
+- `reliable: false` keeps only the newest message on each topic while a link is
+  behind, instead of dropping messages at random.
+- An RPC answer over 15 KiB, or one that isn't JSON, fails the call at once
+  (`payload_too_large`, `rpc_error`) instead of leaving it to its timeout.
+- Every message names its sender from the first one: a newcomer's no longer
+  arrive with `from: null`.
+- Messages that arrive before `connect()` returns reach handlers added right
+  after it.
+- `disconnected` gives one of `client`, `superseded`, `removed`, `room_closed`,
+  `server_shutdown` or `network`, no longer the media library's own value.
+- `ConnectionGrant.transport` is null for a connection with no video or audio,
+  and `ConnectionGrant.data` says where its data goes.
+- Topics are 1 to 128 characters and messages up to 15 KiB, checked before
+  sending (`invalid_request`, `payload_too_large`).
+- Needs Node 22 or later.
+
+### Added
+
+- `on("refused")`: a message you sent wasn't carried, and why.
+- `RoomParticipant.media`: whether a connection has video and audio, or joined for
+  data alone.
+- Error codes `room_paused`, `media_fixed`, `pause_unconfirmed`, `unavailable`
+  and `sdk_outdated`; events `stream.paused` and `stream.resumed`.
+
 ## [0.9.0] - 2026-12-29
 
 ### Fixed

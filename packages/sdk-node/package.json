@@ -1,7 +1,7 @@
 {
   "name": "@droidhub/sdk-node",
-  "version": "0.9.0",
-  "description": "@droidhub/sdk for Node apps that join rooms: send and receive video, audio and real-time data from Node. Includes LiveKit's Node SDK.",
+  "version": "0.10.0",
+  "description": "@droidhub/sdk for Node apps with video or audio: send and receive video, audio and real-time data from Node. Includes LiveKit's Node SDK.",
   "license": "MIT",
   "homepage": "https://platform.droidhub.cloud/docs/sdk",
   "repository": {
@@ -38,7 +38,7 @@
     "./dist/livekit-node.js"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "publishConfig": {
     "access": "public"
@@ -50,7 +50,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@droidhub/sdk": "0.9.0",
+    "@droidhub/sdk": "0.10.0",
     "@livekit/rtc-node": "^1.2.0"
   }
 }
